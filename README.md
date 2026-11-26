@@ -48,7 +48,7 @@ In Orca, open **Settings → Plugins**, search for **PR Radar** and press **Revi
 orca plugin install ninjars.pr-radar
 ```
 
-The first run installs nothing: it lists the access PR Radar asks for and prints the same command with `--approve <fingerprint>`. Run that to install. PR Radar then appears as a satellite dish at the top of the right sidebar.
+The first run installs nothing: it lists the access PR Radar asks for and prints the same command with `--approve <fingerprint>`. Run that to install. PR Radar then appears as a pulse line at the top of the right sidebar.
 
 It needs the [GitHub CLI](https://cli.github.com/), signed in: `gh auth login`.
 
@@ -111,4 +111,4 @@ npm run check              # types, lint, manifest, tests and panel checks
 
 ## License
 
-[MIT](LICENSE). The panel icon is [Lucide](https://lucide.dev)'s `satellite-dish` ([ISC](https://lucide.dev/license)).
+[MIT](LICENSE).
