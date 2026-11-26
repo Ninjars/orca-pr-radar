@@ -79,7 +79,7 @@
       {
         "id": "prs",
         "text": "PRs",
-        "icon": "bell",
+        "icon": "activity",
         "tooltip": "Pull requests that need you",
         "command": "show"
       }
