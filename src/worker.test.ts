@@ -1,12 +1,9 @@
-// ワーカーを、偽物の GitHub と、Orca の代わりのホストで動かして確かめる。
-
 import { assert, type MockHost, mockHost, mountWorker, test } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { answer, prNode } from '../fixtures/samples.ts'
+import { answer, prNode, withDetails } from '../fixtures/samples.ts'
 import type { PrRow, PrsState } from './protocol.ts'
 import { createWorker, type Worker } from './worker.ts'
 
-/** 「owner/name #番号」。どの PR の行かを確かめるため。 */
 const placeOf = (row: PrRow) => row.url.replace('https://github.com/', '').replace('/pull/', ' #')
 
 interface Fake {
@@ -25,6 +22,11 @@ async function start(
     disposes: 0,
     reply: options.reply ?? (() => answer([])),
   }
+  const details = withDetails((variables) => {
+    const q = typeof variables.q === 'string' ? variables.q : ''
+    fake.queries.push(q)
+    return fake.reply(q)
+  })
   let worker: Worker | null = null
   let api: OrcaWorkerApi | null = null
   const mounted = await mountWorker(
@@ -36,10 +38,7 @@ async function start(
           (command) => {
             fake.commands.push(command)
             return {
-              async graphql(_query, { q }) {
-                fake.queries.push(q ?? '')
-                return fake.reply(q ?? '')
-              },
+              graphql: (_query, variables) => details(variables),
               dispose() {
                 fake.disposes += 1
               },
@@ -62,12 +61,12 @@ async function start(
   }
 }
 
-/** 起きるまで待つ。起きなければ、テストを失敗させる（待ち続けない）。 */
+/** Polls briefly, then fails rather than hang. */
 async function until(happened: () => boolean): Promise<void> {
   for (let i = 0; i < 500 && !happened(); i += 1) {
     await new Promise((resolve) => setTimeout(resolve, 2))
   }
-  assert.ok(happened(), '待っていたことが起きなかった')
+  assert.ok(happened(), 'it never happened')
 }
 
 const isMine = (q: string) => q.includes(' author:@me')
@@ -76,7 +75,7 @@ const oneOfMine =
   (q: string) =>
     answer(isMine(q) ? [prNode('a/b#1', overrides)] : [])
 
-test('パネルに頼まれるまで、GitHub に問い合わせない', async () => {
+test('without polling, nothing is fetched until the panel asks', async () => {
   const { fake, mounted } = await start()
   const state = await mounted.request('prs.get')
   assert.equal(state.status, 'starting')
@@ -84,7 +83,7 @@ test('パネルに頼まれるまで、GitHub に問い合わせない', async (
   await mounted.deactivate()
 })
 
-test('取りに行き、途中と結果をパネルに知らせる', async () => {
+test('fetches, posting progress and the result', async () => {
   const { mounted, refresh, states } = await start({ reply: oneOfMine() })
   const state = await refresh()
   assert.equal(state.status, 'ready')
@@ -102,7 +101,7 @@ test('取りに行き、途中と結果をパネルに知らせる', async () =>
   await mounted.deactivate()
 })
 
-test('新しければ取りに行かない。頼みが重なっても、1 回だけ取る', async () => {
+test('a fresh result is reused; overlapping requests share one fetch', async () => {
   const { fake, mounted, refresh } = await start()
   await Promise.all([refresh(), refresh(), refresh(60_000)])
   assert.equal(fake.queries.length, 3)
@@ -113,7 +112,7 @@ test('新しければ取りに行かない。頼みが重なっても、1 回だ
   await mounted.deactivate()
 })
 
-test('失敗しても、前に取れた行を残す。次に成功すれば直る', async () => {
+test('a failure keeps earlier rows; the next success clears it', async () => {
   const { fake, mounted, refresh } = await start({ reply: oneOfMine() })
   await refresh()
   fake.reply = () => {
@@ -125,7 +124,7 @@ test('失敗しても、前に取れた行を残す。次に成功すれば直�
   assert.equal(failed.mine.length, 1)
   assert.equal(failed.fetching, false)
 
-  // 失敗のあとは、新しくても取り直す
+  // After a failure, fetch even when fresh
   fake.reply = oneOfMine()
   const fixed = await refresh(60_000)
   assert.equal(fixed.status, 'ready')
@@ -133,14 +132,14 @@ test('失敗しても、前に取れた行を残す。次に成功すれば直�
   await mounted.deactivate()
 })
 
-test('コンフリクトの計算待ちがあれば、1 回だけ聞き直す', async () => {
+test('uncomputed conflicts trigger exactly one re-fetch', async () => {
   const { fake, mounted, refresh } = await start({ reply: oneOfMine({ mergeable: 'UNKNOWN' }) })
   await refresh()
   assert.equal(fake.queries.length, 6)
   await mounted.deactivate()
 })
 
-test('設定の対象とコマンドを使う。読めない対象は伝える', async () => {
+test('uses the targets and command settings, reporting unreadable targets', async () => {
   const { fake, mounted, refresh } = await start({
     settings: { targets: 'acme/* a/b/c', command: '/opt/gh' },
   })
@@ -151,7 +150,7 @@ test('設定の対象とコマンドを使う。読めない対象は伝える',
   await mounted.deactivate()
 })
 
-test('対象が 1 つも読めなければ、全部を出さずに止める', async () => {
+test('no readable target stops rather than showing everything', async () => {
   const { fake, mounted, refresh } = await start({ settings: { targets: '"x"' } })
   const state = await refresh()
   assert.equal(state.status, 'problem')
@@ -160,7 +159,7 @@ test('対象が 1 つも読めなければ、全部を出さずに止める', as
   await mounted.deactivate()
 })
 
-test('取っている間に止められたら、何も知らせない', async () => {
+test('disposed mid-fetch, it posts nothing', async () => {
   let release: () => void = () => undefined
   const held = new Promise<void>((resolve) => {
     release = resolve
@@ -181,7 +180,7 @@ test('取っている間に止められたら、何も知らせない', async ()
   assert.equal(states().length, before)
 })
 
-test('設定が変わったら、前の設定で取ったものを捨てて取り直す', async () => {
+test('a settings change drops the old fetch and fetches again', async () => {
   const held: (() => void)[] = []
   const { fake, mounted, refresh, change, states } = await start({
     reply: async (q) => {
@@ -193,7 +192,7 @@ test('設定が変わったら、前の設定で取ったものを捨てて取�
   await until(() => held.length === 3)
   await change('targets', 'acme')
   await until(() => states().at(-1)?.status === 'ready' && states().at(-1)?.fetching === false)
-  // 前の設定で取りに行ったものが、遅れて届く
+  // The fetch under the old settings lands late
   for (const release of held) release()
   await first
   const last = states().at(-1)
@@ -206,12 +205,12 @@ test('設定が変わったら、前の設定で取ったものを捨てて取�
   await mounted.deactivate()
 })
 
-test('大きすぎる結果は送らず、頼まれた答えで返す', async () => {
+test('a result too big to post still returns as the answer', async () => {
   let page = 0
   const nodes = () => {
     page += 1
     return Array.from({ length: 50 }, (_, i) =>
-      prNode(`${'o'.repeat(39)}/${'r'.repeat(100)}#${page * 100 + i}`, { title: '題'.repeat(120) }),
+      prNode(`${'o'.repeat(39)}/${'r'.repeat(100)}#${page * 100 + i}`, { title: '€'.repeat(120) }),
     )
   }
   const { mounted, refresh, states } = await start({
@@ -221,5 +220,170 @@ test('大きすぎる結果は送らず、頼まれた答えで返す', async ()
   assert.equal(state.status, 'ready')
   assert.equal(state.mine.length, 200)
   assert.ok(states().every((posted) => posted.status === 'starting'))
+  await mounted.deactivate()
+})
+
+test('Status bar counts what needs you; a new reason notifies, startup does not', async () => {
+  const failing = (q: string) =>
+    answer(
+      isMine(q)
+        ? [
+            prNode('a/b#1', {
+              commits: { nodes: [{ commit: { statusCheckRollup: { state: 'FAILURE' } } }] },
+            }),
+          ]
+        : [],
+    )
+  const { fake, mounted, refresh } = await start({ reply: failing })
+  await refresh()
+  const host = mounted.host
+  assert.deepEqual(
+    host.callsOf('statusBar.update').map((p) => (p as { text: string }).text),
+    ['1 PR needs you'],
+  )
+  assert.equal(host.callsOf('notifications.show').length, 0)
+
+  // The same reason again: no notification
+  await refresh()
+  assert.equal(host.callsOf('notifications.show').length, 0)
+
+  // A review request arrives
+  fake.reply = (q) =>
+    q.includes('review-requested:@me') && !q.includes('reviewed-by')
+      ? answer([prNode('a/c#2', { author: { login: 'kato' } })])
+      : failing(q)
+  await refresh()
+  assert.equal((host.callsOf('statusBar.update').at(-1) as { text: string }).text, '2 PRs need you')
+  const shown = host.callsOf('notifications.show') as { title: string; body: string }[]
+  assert.equal(shown.length, 1)
+  assert.equal(shown[0]?.title, 'Review requested · by kato')
+  assert.match(shown[0]?.body ?? '', /^a\/c · /)
+  await mounted.deactivate()
+})
+
+test('Notifications can be turned off', async () => {
+  const { fake, mounted, refresh } = await start({
+    settings: { notify: false as unknown as string },
+  })
+  await refresh()
+  fake.reply = (q) =>
+    q.includes('review-requested:@me') && !q.includes('reviewed-by')
+      ? answer([prNode('a/c#2', { author: { login: 'kato' } })])
+      : answer([])
+  await refresh()
+  assert.equal(mounted.host.callsOf('notifications.show').length, 0)
+  await mounted.deactivate()
+})
+
+test('A long status bar tooltip is clipped, not refused', async () => {
+  const many = (q: string) =>
+    answer(
+      isMine(q)
+        ? Array.from({ length: 20 }, (_, i) =>
+            prNode(`acme/some-long-repository-name#${i}`, { mergeable: 'CONFLICTING' }),
+          )
+        : [],
+    )
+  const { mounted, refresh } = await start({ reply: many })
+  await refresh()
+  const [update] = mounted.host.callsOf('statusBar.update') as { tooltip: string }[]
+  assert.ok((update?.tooltip.length ?? 0) <= 256)
+  assert.deepEqual(mounted.refusals, [])
+  await mounted.deactivate()
+})
+
+const reviewsOf = (...list: [string, string, string][]) => ({
+  totalCount: list.length,
+  nodes: list.map(([login, state, at]) => ({
+    state,
+    submittedAt: at,
+    author: { __typename: 'User', login },
+  })),
+})
+const failingChecks = { nodes: [{ commit: { statusCheckRollup: { state: 'FAILURE' } } }] }
+const requestedOnly = (q: string) =>
+  q.includes('review-requested:@me') && !q.includes('reviewed-by')
+
+test('A re-request after another review notifies; a CI change on the same request does not', async () => {
+  let node = prNode('a/c#2', { author: { login: 'kato' } })
+  const { mounted, refresh } = await start({
+    reply: (q) => answer(requestedOnly(q) ? [node] : []),
+  })
+  await refresh()
+  const shown = () => mounted.host.callsOf('notifications.show') as { title: string }[]
+
+  node = { ...node, commits: failingChecks }
+  await refresh()
+  assert.equal(shown().length, 0)
+
+  node = {
+    ...node,
+    viewerLatestReview: { state: 'COMMENTED', submittedAt: '2026-11-20T00:00:00Z' },
+  }
+  await refresh()
+  assert.equal(shown().length, 1)
+  assert.match(shown()[0]?.title ?? '', /^Re-requested/)
+  await mounted.deactivate()
+})
+
+test('A review submitted on your pull request notifies, once', async () => {
+  let node = prNode('a/b#1')
+  const { mounted, refresh } = await start({ reply: (q) => answer(isMine(q) ? [node] : []) })
+  await refresh()
+  const shown = () => mounted.host.callsOf('notifications.show') as { title: string }[]
+
+  node = { ...node, latestReviews: reviewsOf(['kato', 'APPROVED', '2026-11-25T00:00:00Z']) }
+  await refresh()
+  await refresh()
+  assert.deepEqual(
+    shown().map((n) => n.title),
+    ['kato approved'],
+  )
+
+  // Changes requested makes it need you: one line, with the reason
+  node = {
+    ...node,
+    reviewDecision: 'CHANGES_REQUESTED',
+    latestOpinionatedReviews: reviewsOf(['sato', 'CHANGES_REQUESTED', '2026-11-26T00:00:00Z']),
+    latestReviews: reviewsOf(
+      ['kato', 'APPROVED', '2026-11-25T00:00:00Z'],
+      ['sato', 'CHANGES_REQUESTED', '2026-11-26T00:00:00Z'],
+    ),
+  }
+  await refresh()
+  assert.deepEqual(
+    shown().map((n) => n.title),
+    ['kato approved', 'Changes requested'],
+  )
+  await mounted.deactivate()
+})
+
+test('Reviews that were already there at startup do not notify', async () => {
+  const node = prNode('a/b#1', {
+    latestReviews: reviewsOf(['kato', 'APPROVED', '2026-11-25T00:00:00Z']),
+  })
+  const { mounted, refresh } = await start({ reply: (q) => answer(isMine(q) ? [node] : []) })
+  await refresh()
+  await refresh()
+  assert.equal(mounted.host.callsOf('notifications.show').length, 0)
+  await mounted.deactivate()
+})
+
+test('A failing notification does not turn a successful fetch into a problem', async () => {
+  const host = mockHost({ settings: {} })
+  const { fake, mounted, refresh } = await start({ host })
+  await refresh()
+  fake.reply = (q) =>
+    requestedOnly(q) ? answer([prNode('a/c#2', { author: { login: 'kato' } })]) : answer([])
+  // A fetch reads settings for targets, then command, then notify: fail only the third
+  let reads = 0
+  host.respond('settings.get', () => {
+    reads += 1
+    if (reads === 3) throw new Error('settings unavailable')
+    return { settings: {} }
+  })
+  const state = await refresh()
+  assert.equal(state.status, 'ready')
+  assert.equal(state.reviews.length, 1)
   await mounted.deactivate()
 })

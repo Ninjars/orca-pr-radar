@@ -1,11 +1,11 @@
 import { assert, test } from 'orca/testing'
-import { answer, checks, prNode, reviewed } from '../fixtures/samples.ts'
+import { answer, checks, comments, prNode, reviewed } from '../fixtures/samples.ts'
 import { parsePage, parseTargets, pullRequestOf, searchesFor } from './github.ts'
 
-test('応答の 1 件から、判定に使うものを取り出す', () => {
+test('reads a node into a PullRequest', () => {
   const pr = pullRequestOf(
     prNode('acme/api#482', {
-      title: '再試行の待ち時間を直す',
+      title: 'Fix the retry delay',
       isDraft: true,
       updatedAt: '2026-11-24T00:00:00Z',
       mergeable: 'CONFLICTING',
@@ -22,17 +22,40 @@ test('応答の 1 件から、判定に使うものを取り出す', () => {
       },
       latestOpinionatedReviews: reviewed('sato', 'CHANGES_REQUESTED'),
       latestReviews: reviewed('bot', 'COMMENTED', 'Bot'),
-      reviewThreads: { totalCount: 2, nodes: [{ isResolved: false }, { isResolved: true }] },
-      viewerLatestReview: { state: 'APPROVED' },
-      commits: checks('ERROR'),
+      reviewThreads: {
+        totalCount: 2,
+        nodes: [
+          {
+            isResolved: false,
+            first: { nodes: [{ author: { login: 'sato' } }] },
+            last: {
+              nodes: [
+                { createdAt: '2026-11-23T00:00:00Z', author: { __typename: 'User', login: 'me' } },
+              ],
+            },
+          },
+          { isResolved: true },
+        ],
+      },
+      comments: comments(['kato', '2026-11-22T00:00:00Z']),
+      viewerLatestReview: { state: 'APPROVED', submittedAt: '2026-11-21T00:00:00Z' },
+      commits: {
+        nodes: [
+          {
+            commit: {
+              committedDate: '2026-11-20T00:00:00Z',
+              statusCheckRollup: { state: 'ERROR' },
+            },
+          },
+        ],
+      },
     }),
   )
   assert.deepEqual(pr as unknown, {
     id: 'PR_acme/api#482',
     number: 482,
     url: 'https://github.com/acme/api/pull/482',
-    title: '再試行の待ち時間を直す',
-    branch: 'api-482',
+    title: 'Fix the retry delay',
     owner: 'acme',
     repo: 'api',
     draft: true,
@@ -47,16 +70,27 @@ test('応答の 1 件から、判定に使うものを取り出す', () => {
       { name: 'copilot', kind: 'bot' },
       { name: null, kind: 'team' },
     ],
-    opinions: [{ login: 'sato', bot: false, state: 'changes' }],
-    latest: [{ login: 'bot', bot: true, state: 'commented' }],
+    opinions: [{ login: 'sato', bot: false, state: 'changes', at: 0 }],
+    latest: [{ login: 'bot', bot: true, state: 'commented', at: 0 }],
     unresolved: 1,
     moreUnresolved: false,
     viewerReview: 'approved',
+    viewerReviewedAt: Date.parse('2026-11-21T00:00:00Z'),
+    lastCommitAt: Date.parse('2026-11-20T00:00:00Z'),
+    comments: [{ login: 'kato', bot: false, at: Date.parse('2026-11-22T00:00:00Z') }],
+    threads: [
+      {
+        resolved: false,
+        starter: 'sato',
+        last: { login: 'me', bot: false, at: Date.parse('2026-11-23T00:00:00Z') },
+      },
+      { resolved: true, starter: null, last: null },
+    ],
     incomplete: false,
   })
 })
 
-test('チェックの結果を読む', () => {
+test('reads the check rollup', () => {
   const of = (state: string | null) => pullRequestOf(prNode('a/b#1', { commits: checks(state) }))
   assert.equal(of('SUCCESS')?.checks, 'passed')
   assert.equal(of('FAILURE')?.checks, 'failed')
@@ -65,7 +99,7 @@ test('チェックの結果を読む', () => {
   assert.equal(of(null)?.checks, 'none')
 })
 
-test('欠けた項目は、ないものと言い切らない', () => {
+test('missing fields are not read as empty', () => {
   const pr = pullRequestOf({
     id: 'x',
     number: 1,
@@ -79,10 +113,12 @@ test('欠けた項目は、ないものと言い切らない', () => {
   assert.equal(pr?.mergeable, 'unknown')
   assert.deepEqual(pr?.requested, [])
   assert.equal(pr?.incomplete, true)
-  assert.deepEqual(pr?.latest as unknown, [{ login: 'ghost', bot: false, state: 'commented' }])
+  assert.deepEqual(pr?.latest as unknown, [
+    { login: 'ghost', bot: false, state: 'commented', at: 0 },
+  ])
 })
 
-test('上限で切れた一覧は、読み切れていないものとして扱う', () => {
+test('a connection cut off at its limit is incomplete', () => {
   const cut = { totalCount: 51, nodes: [] }
   const of = (overrides: Record<string, unknown>) => pullRequestOf(prNode('a/b#1', overrides))
   assert.equal(of({})?.incomplete, false)
@@ -93,17 +129,17 @@ test('上限で切れた一覧は、読み切れていないものとして扱�
   assert.equal(of({ reviewThreads: cut })?.moreUnresolved, true)
 })
 
-test('GitHub が一部を読めなかった PR だけを、読み切れていないものとして扱う', () => {
+test('only the nodes GitHub failed on are incomplete', () => {
   const page = parsePage(
     answer([prNode('a/b#1'), prNode('a/b#2'), prNode('a/b#3')], {
       errors: [
-        { message: 'だめ', path: ['search', 'nodes', 1, 'reviewDecision'] },
-        // 名前の見えないチーム。依頼中であることは分かっている
+        { message: 'failed', path: ['search', 'nodes', 1, 'reviewDecision'] },
+        // A hidden team's name: the request itself is still known
         {
-          message: '見えない',
+          message: 'hidden',
           path: ['search', 'nodes', 2, 'reviewRequests', 'nodes', 0, 'requestedReviewer', 'name'],
         },
-        { message: '場所が分からない' },
+        { message: 'no path' },
       ],
     }),
   )
@@ -113,47 +149,46 @@ test('GitHub が一部を読めなかった PR だけを、読み切れていな
   )
 })
 
-test('題は 1 行にし、長すぎれば切る', () => {
+test('titles become one line, cut when too long', () => {
   const of = (title: unknown) => pullRequestOf(prNode('a/b#1', { title }))?.title
   assert.equal(of('  a\n\tb\u0007c '), 'a b c')
-  assert.equal(of('あ'.repeat(120)), 'あ'.repeat(120))
+  assert.equal(of('é'.repeat(120)), 'é'.repeat(120))
   assert.equal(of('😀'.repeat(121)), `${'😀'.repeat(119)}…`)
   assert.equal(of(null), '')
 })
 
-test('行にできない形は読まない', () => {
+test('unusable nodes are skipped', () => {
   assert.equal(pullRequestOf({}), null)
   assert.equal(pullRequestOf(prNode('a/b#1', { number: '1' })), null)
-  assert.equal(pullRequestOf(prNode('a/b#1', { updatedAt: 'いつか' })), null)
+  assert.equal(pullRequestOf(prNode('a/b#1', { updatedAt: 'someday' })), null)
   assert.equal(pullRequestOf(prNode('a/b#1', { repository: null })), null)
-  // 押すとブラウザーで開くので、https だけ
   assert.equal(pullRequestOf(prNode('a/b#1', { url: 'javascript:alert(1)' })), null)
 })
 
-test('一部だけ読めた応答は、読めたものと失敗の両方を返す', () => {
+test('a partial answer returns both the rows and the errors', () => {
   const page = parsePage(
     answer([prNode('a/b#1'), null, {}], {
       total: 9,
       next: 'C1',
-      errors: [{ message: 'SAML が要る' }],
+      errors: [{ message: 'SAML required' }],
     }),
   )
   assert.equal(page.prs.length, 1)
   assert.equal(page.unreadable, 2)
   assert.equal(page.total, 9)
   assert.equal(page.next, 'C1')
-  assert.deepEqual(page.errors, ['SAML が要る'])
+  assert.deepEqual(page.errors, ['SAML required'])
 })
 
-test('使えない応答は、理由を投げる', () => {
+test('an unusable answer throws the reason', () => {
   assert.throws(() => parsePage('<html>'), /not JSON/)
-  assert.throws(() => parsePage('{"errors":[{"message":"だめ"}]}'), /GitHub: だめ/)
+  assert.throws(() => parsePage('{"errors":[{"message":"failed"}]}'), /GitHub: failed/)
   assert.throws(() => parsePage('{"message":"Bad credentials"}'), /GitHub: Bad credentials/)
   assert.throws(() => parsePage('[]'), /unexpected form/)
   assert.throws(() => parsePage('{"data":{"viewer":{"login":"me"},"search":null}}'), /unexpected/)
 })
 
-test('対象の設定を読む。決まった文字だけを検索の文に入れる', () => {
+test('parses targets, letting only safe characters into the query', () => {
   assert.deepEqual(parseTargets('') as unknown, { qualifiers: [], invalid: [] })
   assert.deepEqual(parseTargets(' acme, shakechi/*\nacme/web.js ') as unknown, {
     qualifiers: ['user:acme', 'user:shakechi', 'repo:acme/web.js'],
@@ -170,7 +205,7 @@ test('対象の設定を読む。決まった文字だけを検索の文に入�
   ])
 })
 
-test('検索の文', () => {
+test('search queries', () => {
   const { mine, requested, reviewed: done } = searchesFor(['user:acme', 'repo:a/b'])
   assert.match(mine, /^is:pr is:open .*author:@me user:acme repo:a\/b$/)
   assert.match(requested, / review-requested:@me -author:@me /)

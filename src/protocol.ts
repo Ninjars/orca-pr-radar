@@ -1,56 +1,54 @@
-// パネルとワーカーの間の約束。両方がこのファイルを読む。
+// The contract between the panel and the worker; both import this file.
 
-/** 自分の PR の状態。並べる順。Todo がたまっても、直すものが下に隠れないようにする。 */
-export const MINE_STATES = ['fix', 'todo', 'waiting', 'merge'] as const
-export type MineState = (typeof MINE_STATES)[number]
+export type MineState = 'fix' | 'reply' | 'todo' | 'waiting' | 'merge'
+export type ReviewState = 'review' | 'waiting'
 
-/** 自分に来ているレビュー依頼の状態。並べる順。 */
-export const REVIEW_STATES = ['review', 'waiting'] as const
-export type ReviewState = (typeof REVIEW_STATES)[number]
-
-/** パネルに出す 1 行。 */
 export interface PrRow<S extends string = string> {
   id: string
   url: string
-  // 「owner/name」。自分のリポジトリなら owner を省く
+  // The owner is left out for your own repositories
   repo: string
-  // ブランチ。作者の名前で始まるもの（kato/fix-login）は、その部分を省く
-  branch: string
+  number: number
   title: string
-  // 状態の理由や、誰を待っているか
+  // Why it is in this state, or who it waits for
   note: string
-  // 最後の更新（ミリ秒）
   updatedAt: number
   draft: boolean
   state: S
+  // The viewer's turn: a fix, comments to answer, a review requested, or replies to their review
+  attention: boolean
+  // Latest activity by someone else, for the "New" marker
+  activityAt: number | null
+  // What a notification about it leads with
+  headline: string
+  // Changes only when the reason it needs the viewer changes, so each reason notifies once
+  alertKey: string
+  // Each other person's latest review, bots left out. Your own pull requests only
+  submitted: { login: string; state: 'approved' | 'changes' | 'commented'; at: number }[]
 }
 
 export interface PrsState {
-  // starting: まだ 1 回も取れていない。ready: 取れている。problem: 最後の取得に失敗した
+  // starting: nothing fetched yet; problem: the last fetch failed, earlier rows are kept
   status: 'starting' | 'ready' | 'problem'
-  // problem のとき、利用者に見せる説明。前に取れた行は残っている
   problem: string | null
-  // 取れたが、伝えることがあるとき（一部が読めなかった、など）
+  // Fetched, with something to say (e.g. some pull requests could not be read)
   warning: string | null
   mine: PrRow<MineState>[]
   reviews: PrRow<ReviewState>[]
-  // 多すぎて取らなかった数
-  omitted: { mine: number; reviews: number }
-  // 最後に取れた時刻（ミリ秒）
+  // Beyond the page limit, so not fetched
+  omitted: number
   fetchedAt: number | null
-  // いま取りに行っているか
   fetching: boolean
 }
 
 declare module 'orca' {
   interface PluginRequests {
-    /** いま分かっているもの。取りには行かない。 */
+    /** What the worker has now, without fetching. */
     'prs.get': { output: PrsState }
-    /** GitHub から取る。maxAgeMs より新しければ、取らずに今のものを返す。 */
+    /** Fetches unless the last fetch is younger than maxAgeMs. */
     'prs.refresh': { input: { maxAgeMs: number }; output: PrsState }
   }
   interface PluginPanelEvents {
-    /** 変わるたびに、開いているパネルに届く。 */
     'prs.changed': PrsState
   }
 }

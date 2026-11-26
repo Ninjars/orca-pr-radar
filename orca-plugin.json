@@ -1,11 +1,11 @@
 {
   "manifestVersion": 2,
-  "id": "prs",
-  "name": "PRs",
-  "version": "0.1.0",
-  "description": "Shows your pull requests and the reviews requested from you, grouped by what to do next. Reads GitHub through the gh command.",
+  "id": "pr-radar",
+  "name": "PR Radar",
+  "version": "0.2.0",
+  "description": "Your open pull requests and the reviews asked of you, across every repository, in a section per repository. Flags what needs you: failing checks, conflicts, comments waiting for your reply, re-requested reviews and replies to your review. Reads GitHub through the gh command.",
   "engines": {
-    "orca": ">=1.4.259"
+    "orca": ">=1.4.274"
   },
   "execution": "trusted-worker",
   "pluginApi": 1,
@@ -14,8 +14,11 @@
     "panels": [
       {
         "id": "prs",
-        "title": "PRs",
-        "icon": "bell",
+        "title": "PR Radar",
+        "icon": {
+          "path": "M18 12a6 6 0 0 0 -6 -6 M2.824 10.459a8 8 0 0 0 10.717 10.717c.558 -.276 .623 -1.012 .183 -1.452l-9.448 -9.448c-.44 -.44 -1.176 -.375 -1.452 .183 M22 12A10 10 0 0 0 12 2 M9 15L13 11",
+          "mode": "stroke"
+        },
         "entry": "src/panel.tsx",
         "ui": "components"
       }
@@ -36,12 +39,38 @@
         "type": "string",
         "default": "",
         "placeholder": "gh"
+      },
+      {
+        "key": "notify",
+        "title": "Notify me",
+        "description": "Show a desktop notification when a pull request starts needing you.",
+        "type": "boolean",
+        "default": true
+      }
+    ],
+    "commands": [
+      {
+        "id": "show",
+        "title": "PR Radar: Toggle the right sidebar",
+        "action": "sidebar.right.toggle"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "prs",
+        "text": "PRs",
+        "icon": "bell",
+        "tooltip": "Pull requests that need you",
+        "command": "show"
       }
     ]
   },
   "capabilities": [
     {
       "kind": "settings:own"
+    },
+    {
+      "kind": "notifications:show"
     }
   ]
 }

@@ -1,10 +1,9 @@
 import { assert, test } from 'orca/testing'
-import { answer, prNode, requested, reviewed } from '../fixtures/samples.ts'
+import { answer, prNode, requested, reviewed, withDetails } from '../fixtures/samples.ts'
 import { collect, MAX_ROWS } from './collect.ts'
 import type { GitHub } from './gh.ts'
 import type { PrRow } from './protocol.ts'
 
-/** 「owner/name #番号」。どの PR の行かを確かめるため。 */
 const placeOf = (row: PrRow) => row.url.replace('https://github.com/', '').replace('/pull/', ' #')
 
 type Kind = 'mine' | 'requested' | 'reviewed'
@@ -14,23 +13,22 @@ function kindOf(q: string | null | undefined): Kind {
   return q?.includes('reviewed-by:@me') ? 'reviewed' : 'requested'
 }
 
-/** 検索ごとに決まった答えを返す、偽物の GitHub。 */
 function fake(answers: Partial<Record<Kind, (after: string | null, q: string) => string>>) {
   const asked: { kind: Kind; after: string | null; q: string }[] = []
-  const github: GitHub = {
-    async graphql(_query, { q, after }) {
-      const call = { kind: kindOf(q), after: after ?? null, q: q ?? '' }
-      asked.push(call)
-      return answers[call.kind]?.(call.after, call.q) ?? answer([])
-    },
-    dispose() {},
-  }
+  const reply = withDetails((variables) => {
+    const q = typeof variables.q === 'string' ? variables.q : ''
+    const after = typeof variables.after === 'string' ? variables.after : null
+    const call = { kind: kindOf(q), after, q }
+    asked.push(call)
+    return answers[call.kind]?.(call.after, call.q) ?? answer([])
+  })
+  const github: GitHub = { graphql: (_query, variables) => reply(variables), dispose() {} }
   return { github, asked }
 }
 
 const at = (day: number) => ({ updatedAt: `2026-11-${String(day).padStart(2, '0')}T00:00:00Z` })
 
-test('自分の PR とレビュー依頼を、新しい順の行にする', async () => {
+test('your PRs and review requests become rows, newest first', async () => {
   const { github } = fake({
     mine: () =>
       answer([
@@ -67,14 +65,14 @@ test('自分の PR とレビュー依頼を、新しい順の行にする', asyn
   assert.equal(found.unsettled, false)
 })
 
-test('対象は、3 つの検索のすべてに入る', async () => {
+test('targets go into all three searches', async () => {
   const { github, asked } = fake({})
   await collect(github, ['user:acme'])
   assert.equal(asked.length, 3)
   assert.ok(asked.every((call) => call.q.endsWith(' user:acme')))
 })
 
-test('続きを読む。同じ PR が 2 回届いても 1 行にする', async () => {
+test('reads further pages; a PR returned twice is one row', async () => {
   const { github, asked } = fake({
     mine: (after) =>
       after === null
@@ -87,10 +85,10 @@ test('続きを読む。同じ PR が 2 回届いても 1 行にする', async (
     asked.filter((call) => call.kind === 'mine').map((call) => call.after),
     [null, 'C1'],
   )
-  assert.equal(found.omitted.mine, 0)
+  assert.equal(found.omitted, 0)
 })
 
-test('多すぎるときは途中でやめて、残りの数を伝える', async () => {
+test('stops at the page limit and counts the rest', async () => {
   let page = 0
   const { github } = fake({
     mine: () => {
@@ -101,10 +99,10 @@ test('多すぎるときは途中でやめて、残りの数を伝える', async
   })
   const found = await collect(github, [])
   assert.equal(found.mine.length, MAX_ROWS)
-  assert.equal(found.omitted.mine, 30)
+  assert.equal(found.omitted, 30)
 })
 
-test('2 つの検索の両方に出た PR は、レビューの番として 1 行だけ出す', async () => {
+test('a PR in both review searches is one Review row', async () => {
   const node = prNode('acme/web#91', {
     author: { login: 'kato' },
     latestOpinionatedReviews: reviewed('me', 'CHANGES_REQUESTED'),
@@ -117,7 +115,7 @@ test('2 つの検索の両方に出た PR は、レビューの番として 1 �
   )
 })
 
-test('コンフリクトの計算が終わっていなければ、前に分かっていた値を使う', async () => {
+test('an uncomputed conflict state falls back to the last known one', async () => {
   const of = (mergeable: string) =>
     fake({ mine: () => answer([prNode('a/b#1', { mergeable })]) }).github
 
@@ -134,21 +132,21 @@ test('コンフリクトの計算が終わっていなければ、前に分か�
   assert.equal(third.unsettled, true)
 })
 
-test('読めなかった PR があれば、数と理由を伝える', async () => {
+test('unreadable PRs are counted, with the reason', async () => {
   const { github } = fake({
-    mine: () => answer([prNode('a/b#1'), null], { errors: [{ message: 'SAML が要る' }] }),
+    mine: () => answer([prNode('a/b#1'), null], { errors: [{ message: 'SAML required' }] }),
   })
   const found = await collect(github, [])
   assert.equal(found.mine.length, 1)
-  assert.equal(found.warning, '1 pull request could not be read. SAML が要る')
+  assert.equal(found.warning, '1 pull request could not be read. SAML required')
 })
 
-test('1 つの検索が失敗したら、全体を失敗にする（欠けた一覧を、全部だと見せない）', async () => {
+test('one failed search fails the whole fetch, rather than show a partial list', async () => {
   const { github } = fake({ reviewed: () => '{"message":"Bad credentials"}' })
   await assert.rejects(collect(github, []), /Bad credentials/)
 })
 
-test('1 つの検索が失敗したら、ほかの検索の続きは読まず、終わるのを待ってから失敗する', async () => {
+test('after one search fails, the others stop paging and are awaited before failing', async () => {
   let release: () => void = () => undefined
   const held = new Promise<void>((resolve) => {
     release = resolve
@@ -156,9 +154,9 @@ test('1 つの検索が失敗したら、ほかの検索の続きは読まず、
   const asked: string[] = []
   const github: GitHub = {
     async graphql(_query, { q, after }) {
-      const kind = kindOf(q)
+      const kind = kindOf(typeof q === 'string' ? q : null)
       asked.push(`${kind}:${after ?? ''}`)
-      if (kind === 'reviewed') throw new Error('だめ')
+      if (kind === 'reviewed') throw new Error('failed')
       await held
       return answer([prNode('a/b#1')], { total: 99, next: 'C1' })
     },
@@ -168,7 +166,7 @@ test('1 つの検索が失敗したら、ほかの検索の続きは読まず、
   const collecting = collect(github, []).finally(() => {
     settled = true
   })
-  const rejected = assert.rejects(collecting, /だめ/)
+  const rejected = assert.rejects(collecting, /failed/)
   await new Promise((resolve) => setTimeout(resolve, 20))
   assert.equal(settled, false)
   release()
@@ -176,28 +174,84 @@ test('1 つの検索が失敗したら、ほかの検索の続きは読まず、
   assert.deepEqual(asked.sort(), ['mine:', 'requested:', 'reviewed:'])
 })
 
-test('行の見出しは、ブランチとリポジトリ。分かりきった名前は省く', async () => {
+test('rows show the number, and the repository without your own login', async () => {
   const { github } = fake({
-    mine: () =>
-      answer([
-        prNode('me/notes#1', { ...at(9), headRefName: 'me/fix-login' }),
-        prNode('acme/api#2', { ...at(8), headRefName: 'fix/login' }),
-        // 読めなければ番号を出す
-        prNode('acme/api#3', { ...at(7), headRefName: null }),
-        prNode('acme/api#4', { ...at(6), headRefName: 'fix', author: null }),
-      ]),
-    requested: () =>
-      answer([prNode('acme/web#5', { headRefName: 'kato/retry', author: { login: 'kato' } })]),
+    mine: () => answer([prNode('me/notes#1', at(9)), prNode('acme/api#2', at(8))]),
   })
   const found = await collect(github, [])
   assert.deepEqual(
-    [...found.mine, ...found.reviews].map((row) => [row.branch, row.repo]),
+    found.mine.map((row) => [row.number, row.repo]),
     [
-      ['fix-login', 'notes'],
-      ['fix/login', 'acme/api'],
-      ['#3', 'acme/api'],
-      ['fix', 'acme/api'],
-      ['retry', 'acme/web'],
+      [1, 'notes'],
+      [2, 'acme/api'],
     ],
   )
+})
+
+test('Thread details are fetched only for new or changed PRs, and expire', async () => {
+  let node = prNode('a/b#1', {
+    ...at(1),
+    reviewThreads: {
+      totalCount: 1,
+      nodes: [
+        {
+          isResolved: false,
+          first: { nodes: [{ author: { login: 'kato' } }] },
+          last: {
+            nodes: [
+              { createdAt: '2026-11-02T00:00:00Z', author: { __typename: 'User', login: 'kato' } },
+            ],
+          },
+        },
+      ],
+    },
+  })
+  const lookups: string[][] = []
+  const reply = withDetails((variables) =>
+    answer(String(variables.q).includes(' author:@me') ? [node] : []),
+  )
+  const github: GitHub = {
+    graphql: (_query, variables) => {
+      if (Array.isArray(variables.ids)) lookups.push(variables.ids)
+      return reply(variables)
+    },
+    dispose() {},
+  }
+
+  const first = await collect(github, [])
+  assert.deepEqual(lookups, [['PR_a/b#1']])
+  // The details reach the verdict: kato spoke last on an open thread
+  assert.equal(first.mine[0]?.state, 'reply')
+
+  const same = await collect(github, [], first.mergeable, first.details)
+  assert.equal(lookups.length, 1)
+  assert.equal(same.mine[0]?.state, 'reply')
+
+  node = { ...node, ...at(3) }
+  await collect(github, [], first.mergeable, first.details)
+  assert.equal(lookups.length, 2)
+
+  const old = new Map([...first.details].map(([id, entry]) => [id, { ...entry, fetchedAt: 0 }]))
+  node = { ...node, ...at(1) }
+  await collect(github, [], first.mergeable, old)
+  assert.equal(lookups.length, 3)
+})
+
+test('Details are looked up in batches', async () => {
+  const nodes = Array.from({ length: 25 }, (_, i) => prNode(`a/b#${i}`))
+  const lookups: number[] = []
+  const reply = withDetails((variables) =>
+    answer(String(variables.q).includes(' author:@me') ? nodes : []),
+  )
+  await collect(
+    {
+      graphql: (_query, variables) => {
+        if (Array.isArray(variables.ids)) lookups.push(variables.ids.length)
+        return reply(variables)
+      },
+      dispose() {},
+    },
+    [],
+  )
+  assert.deepEqual(lookups, [10, 10, 5])
 })

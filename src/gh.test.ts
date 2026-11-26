@@ -1,5 +1,3 @@
-// gh の呼び出しを、gh のふりをするスクリプトで確かめる。GitHub には問い合わせない。
-
 import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -9,7 +7,6 @@ import { createGh } from './gh.ts'
 
 const NO_SHELL = async () => null
 
-/** gh のふりをするスクリプトを置いたフォルダー。 */
 function fakeGh(body: string, name = 'gh'): { dir: string; command: string } {
   const dir = mkdtempSync(join(tmpdir(), 'orca-prs-gh-'))
   const command = join(dir, name)
@@ -21,7 +18,7 @@ function fakeGh(body: string, name = 'gh'): { dir: string; command: string } {
 const ask = (command: string, timeoutMs?: number) =>
   createGh({ command, askShellPath: NO_SHELL, timeoutMs }).graphql('query', { q: 'x', after: null })
 
-test('問い合わせは標準入力で渡し、引数には入れない', async () => {
+test('the query goes on stdin, not in arguments', async () => {
   const { dir, command } = fakeGh(
     'cd "$(dirname "$0")"; echo "$@" > args; cat > input; env > env; echo "{\\"data\\":1}"',
   )
@@ -34,14 +31,14 @@ test('問い合わせは標準入力で渡し、引数には入れない', async
   assert.match(readFileSync(join(dir, 'env'), 'utf8'), /^GH_PROMPT_DISABLED=1$/m)
 })
 
-test('GitHub が一部だけ失敗を返したときは、応答をそのまま返す', async () => {
+test('a partial failure still returns the answer', async () => {
   const { command } = fakeGh(
-    'cat > /dev/null; echo "{\\"errors\\":[]}"; echo "gh: だめ" >&2; exit 1',
+    'cat > /dev/null; echo "{\\"errors\\":[]}"; echo "gh: failed" >&2; exit 1',
   )
   assert.equal(await ask(command), '{"errors":[]}\n')
 })
 
-test('失敗の理由を、利用者に分かる言葉にする', async () => {
+test('failures are explained in plain words', async () => {
   await assert.rejects(ask('/no/such/gh'), /was not found\. Install GitHub CLI/)
   await assert.rejects(ask(fakeGh('exit 4').command), /not signed in to GitHub/)
   await assert.rejects(
@@ -55,18 +52,18 @@ test('失敗の理由を、利用者に分かる言葉にする', async () => {
   await assert.rejects(ask(blocked), /No permission to run/)
 })
 
-test('答えないコマンドは、時間切れで終わらせる', async () => {
-  // 終わるように頼んでも聞かないコマンド
+test('a command that never answers times out', async () => {
+  // Ignores SIGTERM
   const { command } = fakeGh('trap "" TERM; while :; do sleep 0.05; done')
   await assert.rejects(ask(command, 200), /did not answer in time/)
 })
 
-test('出力が長すぎるときを、時間切れと言わない', async () => {
+test('an output overflow is not called a timeout', async () => {
   const { command } = fakeGh('cat > /dev/null; head -c 20000000 /dev/zero')
   await assert.rejects(ask(command), /MAXBUFFER/)
 })
 
-test('見つからないときは、ログインシェルの PATH を 1 回だけ聞いてやり直す', async () => {
+test('when gh is not found, asks the login shell for PATH once and retries', async () => {
   const name = `gh-${Date.now()}`
   const { dir } = fakeGh('cat > /dev/null; echo "{}"', name)
   let asked = 0
@@ -82,7 +79,7 @@ test('見つからないときは、ログインシェルの PATH を 1 回だ�
   assert.equal(asked, 1)
 })
 
-test('止めると、実行の途中のコマンドも終わる', async () => {
+test('dispose kills a running command', async () => {
   const { dir, command } = fakeGh(
     'cd "$(dirname "$0")"; echo $$ > pid; trap "" TERM; while :; do sleep 0.05; done',
   )

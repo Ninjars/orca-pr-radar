@@ -1,6 +1,6 @@
 {
-  "name": "orca-prs",
-  "version": "0.1.0",
+  "name": "orca-pr-radar",
+  "version": "0.2.0",
   "private": true,
   "description": "Orca のプラグイン。自分の PR と、自分に来ているレビュー依頼を、状態ごとにサイドバーへ出す",
   "license": "MIT",
@@ -12,7 +12,8 @@
     "test": "orca plugin test . --json",
     "validate": "orca plugin validate . --json",
     "plugin-check": "orca plugin check . --json",
-    "check": "npm run typecheck && npm run lint && npm run validate && npm test && npm run plugin-check"
+    "check": "npm run typecheck && npm run lint && npm run validate && npm test && npm run plugin-check",
+    "install-plugin": "scripts/install-plugin.sh"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.8",

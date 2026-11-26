@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// gh のふりをする。PR が 1 つもない。
+// A fake gh with no pull requests.
 
 import { answer } from './samples.ts'
 

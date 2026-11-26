@@ -1,19 +1,72 @@
-// GitHub から集めて、パネルに出す行にする。
-
-import { mineVerdict, type PullRequest, requestedVerdict, reviewedVerdict } from './classify.ts'
+import {
+  mineVerdict,
+  othersActivityAt,
+  type PullRequest,
+  requestedVerdict,
+  reviewedBefore,
+  reviewedVerdict,
+  unansweredThreads,
+} from './classify.ts'
 import type { GitHub } from './gh.ts'
-import { PAGE_SIZE, parsePage, QUERY, searchesFor } from './github.ts'
+import {
+  DETAILS_BATCH,
+  DETAILS_QUERY,
+  type Details,
+  PAGE_SIZE,
+  parseDetails,
+  parsePage,
+  QUERY,
+  searchesFor,
+} from './github.ts'
 import type { MineState, PrRow, PrsState, ReviewState } from './protocol.ts'
 
-/** 1 つの検索で読むページの数。これより古いものは取らず、数だけを伝える。 */
+// Per search; anything older is only counted
 const MAX_PAGES = 4
 export const MAX_ROWS = MAX_PAGES * PAGE_SIZE
 
 export interface Collected extends Pick<PrsState, 'mine' | 'reviews' | 'omitted' | 'warning'> {
-  // コンフリクトしているかを、GitHub がまだ計算していないものがあるか
+  // GitHub had not finished computing some conflicts
   unsettled: boolean
-  // 次に集めるとき、まだ計算されていないものの代わりに使う
+  // Stands in for still-unknown values on the next fetch
   mergeable: Map<string, PullRequest['mergeable']>
+  details: DetailsCache
+}
+
+export type DetailsCache = Map<string, { updatedAt: number; fetchedAt: number; details: Details }>
+
+// Resolving a thread may not bump a PR's updatedAt, so cached details also expire
+const DETAILS_MAX_AGE_MS = 10 * 60 * 1000
+
+/** Threads and comments for each PR, fetched only for PRs that changed since they were cached. */
+async function detailsFor(
+  github: GitHub,
+  prs: PullRequest[],
+  cache: DetailsCache,
+): Promise<DetailsCache> {
+  const now = Date.now()
+  const next: DetailsCache = new Map()
+  const stale = new Set<string>()
+  for (const pr of prs) {
+    const cached = cache.get(pr.id)
+    if (
+      cached &&
+      cached.updatedAt === pr.updatedAt &&
+      now - cached.fetchedAt < DETAILS_MAX_AGE_MS
+    ) {
+      next.set(pr.id, cached)
+    } else stale.add(pr.id)
+  }
+  const ids = [...stale]
+  for (let i = 0; i < ids.length; i += DETAILS_BATCH) {
+    const found = parseDetails(
+      await github.graphql(DETAILS_QUERY, { ids: ids.slice(i, i + DETAILS_BATCH) }),
+    )
+    for (const pr of prs) {
+      const details = found.get(pr.id)
+      if (details) next.set(pr.id, { updatedAt: pr.updatedAt, fetchedAt: now, details })
+    }
+  }
+  return next
 }
 
 interface Found {
@@ -32,14 +85,14 @@ async function search(github: GitHub, q: string, stop: AbortSignal): Promise<Fou
   let read = 0
   for (let page = 0; page < MAX_PAGES; page += 1) {
     const result = parsePage(await github.graphql(QUERY, { q, after }))
-    // ほかの検索が失敗していたら、続きは使われない
+    // Another search failed, so this one's result is thrown away
     if (stop.aborted) return found
     found.viewer = result.viewer
     found.unreadable += result.unreadable
     found.errors.push(...result.errors)
     read += result.prs.length + result.unreadable
     total = result.total
-    // ページの間に更新があると、同じ PR が 2 回届くことがある
+    // An update between pages can return the same PR twice
     for (const pr of result.prs) {
       if (seen.has(pr.id)) continue
       seen.add(pr.id)
@@ -52,30 +105,38 @@ async function search(github: GitHub, q: string, stop: AbortSignal): Promise<Fou
   return found
 }
 
-/** 見出しにするブランチ。作者の名前は、行のほかの場所で分かるので省く。 */
-function branchOf(pr: PullRequest): string {
-  if (pr.branch === null) return `#${pr.number}`
-  const prefix = `${pr.author}/`
-  return pr.branch.startsWith(prefix) && pr.branch !== prefix
-    ? pr.branch.slice(prefix.length)
-    : pr.branch
-}
-
 function rowOf<S extends string>(
   pr: PullRequest,
   viewer: string,
   verdict: { state: S; note: string },
+  headline = verdict.note,
 ): PrRow<S> {
   return {
+    headline,
     id: pr.id,
     url: pr.url,
-    branch: branchOf(pr),
+    number: pr.number,
     repo: pr.owner === viewer ? pr.repo : `${pr.owner}/${pr.repo}`,
     title: pr.title,
     note: verdict.note,
     updatedAt: pr.updatedAt,
     draft: pr.draft,
     state: verdict.state,
+    attention: ['fix', 'reply', 'review'].includes(verdict.state),
+    activityAt: othersActivityAt(pr, viewer),
+    // Not the note for a review row: it carries CI state, which must not notify again
+    alertKey:
+      verdict.state === 'review'
+        ? `review:${pr.viewerReviewedAt ?? 0}:${unansweredThreads(pr, viewer, viewer)}`
+        : verdict.note,
+    submitted:
+      pr.author === viewer
+        ? pr.latest.flatMap((r) =>
+            r.bot || r.login === viewer || r.at === 0 || r.state === 'dismissed'
+              ? []
+              : [{ login: r.login, state: r.state, at: r.at }],
+          )
+        : [],
   }
 }
 
@@ -93,6 +154,7 @@ export async function collect(
   github: GitHub,
   qualifiers: readonly string[],
   known: ReadonlyMap<string, PullRequest['mergeable']> = new Map(),
+  cached: DetailsCache = new Map(),
 ): Promise<Collected> {
   const queries = searchesFor(qualifiers)
   const stop = new AbortController()
@@ -102,14 +164,16 @@ export async function collect(
       throw error
     }),
   )
-  // 失敗しても、ほかの検索が終わるのを待つ。先に戻ると、次の取り直しと重なる
+  // Let the others finish even on a failure, or they overlap the next fetch
   await Promise.allSettled(searching)
   const [mine, requested, reviewed] = (await Promise.all(searching)) as [Found, Found, Found]
+  const details = await detailsFor(github, [...mine.prs, ...requested.prs, ...reviewed.prs], cached)
 
   const mergeable: Collected['mergeable'] = new Map()
   let unsettled = false
-  // GitHub は、聞かれてからコンフリクトを計算する。計算が終わるまでは、前に分かっていた値を使う
-  const settle = (pr: PullRequest): PullRequest => {
+  // GitHub computes conflicts lazily, after being asked; use the last known value meanwhile
+  const settle = (raw: PullRequest): PullRequest => {
+    const pr = { ...raw, ...details.get(raw.id)?.details }
     if (pr.mergeable === 'unknown') unsettled = true
     const value = pr.mergeable === 'unknown' ? (known.get(pr.id) ?? 'unknown') : pr.mergeable
     mergeable.set(pr.id, value)
@@ -119,25 +183,31 @@ export async function collect(
   const mineRows: PrRow<MineState>[] = mine.prs
     .map(settle)
     .map((pr) => rowOf(pr, mine.viewer, mineVerdict(pr)))
-  const reviewRows: PrRow<ReviewState>[] = requested.prs
-    .map(settle)
-    .map((pr) => rowOf(pr, requested.viewer, requestedVerdict(pr)))
+  const reviewRows: PrRow<ReviewState>[] = requested.prs.map(settle).map((pr) => {
+    const verdict = requestedVerdict(pr, requested.viewer)
+    // A first request's note is only "by <author>"; say what happened
+    const lead = reviewedBefore(pr) ? verdict.note : `Review requested · ${verdict.note}`
+    return rowOf(pr, requested.viewer, verdict, lead)
+  })
   const asked = new Set(reviewRows.map((row) => row.id))
   for (const raw of reviewed.prs) {
-    // 2 つの検索の間に再依頼されると、両方に出る
+    // A re-request between the two searches puts it in both
     if (asked.has(raw.id)) continue
-    const verdict = reviewedVerdict(raw, reviewed.viewer)
-    if (verdict === null) continue
+    // Settle only rows that are shown, so a hidden PR's unknown conflict state forces no refetch
+    if (reviewedVerdict({ ...raw, ...details.get(raw.id)?.details }, reviewed.viewer) === null)
+      continue
     const pr = settle(raw)
-    reviewRows.push(rowOf(pr, reviewed.viewer, reviewedVerdict(pr, reviewed.viewer) ?? verdict))
+    const verdict = reviewedVerdict(pr, reviewed.viewer)
+    if (verdict !== null) reviewRows.push(rowOf(pr, reviewed.viewer, verdict))
   }
 
   return {
     mine: mineRows.sort(newestFirst),
     reviews: reviewRows.sort(newestFirst),
-    omitted: { mine: mine.omitted, reviews: requested.omitted + reviewed.omitted },
+    omitted: mine.omitted + requested.omitted + reviewed.omitted,
     warning: warningOf([mine, requested, reviewed]),
     unsettled,
     mergeable,
+    details,
   }
 }

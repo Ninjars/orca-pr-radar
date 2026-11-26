@@ -1,11 +1,11 @@
-// GitHub の応答を読む。問い合わせの文と、応答から PullRequest への変換。
-// 応答の形を信じない。知らない形の PR は、読めなかったものとして数える。
+// The search query, and reading its answer into PullRequests.
+// Trusts nothing about the answer's shape: a node it cannot read is counted as unreadable.
 
-import type { PullRequest, Review, Reviewer } from './classify.ts'
+import type { Comment, PullRequest, Review, Reviewer, Thread } from './classify.ts'
 import { toOneLine } from './text.ts'
 
 export const PAGE_SIZE = 50
-/** 題の長さの上限（文字）。数百行をまとめて送るため。 */
+// Hundreds of rows go to the panel in one message
 const TITLE_MAX = 120
 
 export const QUERY = `query($q: String!, $after: String) {
@@ -15,7 +15,7 @@ export const QUERY = `query($q: String!, $after: String) {
     pageInfo { hasNextPage endCursor }
     nodes {
       ... on PullRequest {
-        id number title url headRefName isDraft updatedAt mergeable reviewDecision
+        id number title url isDraft updatedAt mergeable reviewDecision
         author { login }
         repository { name owner { login } }
         reviewRequests(first: 50) {
@@ -30,12 +30,31 @@ export const QUERY = `query($q: String!, $after: String) {
             }
           }
         }
-        latestOpinionatedReviews(first: 50) { totalCount nodes { state author { __typename login } } }
-        latestReviews(first: 50) { totalCount nodes { state author { __typename login } } }
-        reviewThreads(first: 100) { totalCount nodes { isResolved } }
-        viewerLatestReview { state }
-        commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+        latestOpinionatedReviews(first: 50) { totalCount nodes { state submittedAt author { __typename login } } }
+        latestReviews(first: 50) { totalCount nodes { state submittedAt author { __typename login } } }
+        viewerLatestReview { state submittedAt }
+        commits(last: 1) { nodes { commit { committedDate statusCheckRollup { state } } } }
       }
+    }
+  }
+}`
+
+// GitHub charges a query by the most nodes it could return, and the per-thread comments
+// multiply fast (50 PRs x 50 threads x 2). So they are fetched apart, for changed PRs only.
+export const DETAILS_BATCH = 10
+export const DETAILS_QUERY = `query($ids: [ID!]!) {
+  nodes(ids: $ids) {
+    ... on PullRequest {
+      id
+      reviewThreads(first: 50) {
+        totalCount
+        nodes {
+          isResolved
+          first: comments(first: 1) { nodes { author { login } } }
+          last: comments(last: 1) { nodes { createdAt author { __typename login } } }
+        }
+      }
+      comments(last: 20) { nodes { createdAt author { __typename login } } }
     }
   }
 }`
@@ -50,7 +69,7 @@ const stringOf = (value: unknown): string | null =>
   typeof value === 'string' && value !== '' ? value : null
 const nodesOf = (value: unknown): Json[] => listOf(objectOf(value).nodes)
 
-/** 一覧を全部読めたか。届かなかったものや、上限で切れたものを、空の一覧と混ぜない。 */
+/** Whether a connection was read in full: missing or cut off is not the same as empty. */
 function complete(value: unknown): boolean {
   const { nodes, totalCount } = objectOf(value)
   return Array.isArray(nodes) && typeof totalCount === 'number' && totalCount <= nodes.length
@@ -67,9 +86,14 @@ function reviewStateOf(value: unknown): Review['state'] | null {
     case 'COMMENTED':
       return 'commented'
     default:
-      // PENDING（まだ出していないレビュー）など
+      // PENDING: a draft review not submitted yet
       return null
   }
+}
+
+const timeOf = (value: unknown): number | null => {
+  const at = Date.parse(stringOf(value) ?? '')
+  return Number.isFinite(at) ? at : null
 }
 
 function reviewsOf(value: unknown): Review[] {
@@ -77,8 +101,27 @@ function reviewsOf(value: unknown): Review[] {
     const state = reviewStateOf(node.state)
     if (state === null) return []
     const author = objectOf(node.author)
-    return [{ login: stringOf(author.login) ?? 'ghost', bot: author.__typename === 'Bot', state }]
+    const login = stringOf(author.login) ?? 'ghost'
+    return [{ login, bot: author.__typename === 'Bot', state, at: timeOf(node.submittedAt) ?? 0 }]
   })
+}
+
+function commentOf(node: Json | undefined): Comment | null {
+  const at = timeOf(node?.createdAt)
+  if (node === undefined || at === null) return null
+  const author = objectOf(node.author)
+  return { login: stringOf(author.login) ?? 'ghost', bot: author.__typename === 'Bot', at }
+}
+
+const commentsOf = (value: unknown): Comment[] =>
+  nodesOf(value).flatMap((node) => commentOf(node) ?? [])
+
+function threadsOf(value: unknown): Thread[] {
+  return nodesOf(value).map((node) => ({
+    resolved: node.isResolved !== false,
+    starter: stringOf(objectOf(nodesOf(node.first)[0]?.author).login),
+    last: commentOf(nodesOf(node.last)[0]),
+  }))
 }
 
 function reviewersOf(value: unknown): Reviewer[] {
@@ -86,14 +129,14 @@ function reviewersOf(value: unknown): Reviewer[] {
   nodesOf(value).forEach((node, index) => {
     const reviewer = objectOf(node.requestedReviewer)
     const name = stringOf(reviewer.login) ?? stringOf(reviewer.name)
-    // 見る権限のないチームは null で届く。依頼中であることは変わらないので、数に入れる
+    // A team the viewer cannot see arrives as null; it is still a pending request
     if (name === null) {
       found.set(`hidden:${index}`, { name: null, kind: 'team' })
       return
     }
     const kind =
       reviewer.__typename === 'Team' ? 'team' : reviewer.__typename === 'Bot' ? 'bot' : 'user'
-    // 同じ人が 2 回届くことがある
+    // GitHub can list the same reviewer twice
     found.set(`${kind}:${name}`, { name, kind })
   })
   return [...found.values()]
@@ -126,10 +169,42 @@ function mergeableOf(value: unknown): PullRequest['mergeable'] {
   return value === 'CONFLICTING' ? 'conflict' : 'unknown'
 }
 
-/**
- * 応答の 1 件。行にできない形なら null。
- * failed は、この PR のどこかを読むのに GitHub が失敗したこと。
- */
+export type Details = Pick<PullRequest, 'threads' | 'comments' | 'unresolved' | 'moreUnresolved'>
+
+/** Empty when the node has no threads or comments at all: the search leaves them out. */
+function detailsOf(node: Json): Details {
+  const threads = threadsOf(node.reviewThreads)
+  return {
+    threads,
+    comments: commentsOf(node.comments),
+    unresolved: threads.filter((thread) => !thread.resolved).length,
+    moreUnresolved: node.reviewThreads !== undefined && !complete(node.reviewThreads),
+  }
+}
+
+/** The details of each pull request GitHub returned, by id. */
+export function parseDetails(text: string): Map<string, Details> {
+  let body: unknown
+  try {
+    body = JSON.parse(text)
+  } catch {
+    throw new Error('GitHub answered with something that is not JSON')
+  }
+  const nodes = objectOf(objectOf(body).data).nodes
+  if (!Array.isArray(nodes)) {
+    const reason =
+      stringOf(listOf(objectOf(body).errors)[0]?.message) ?? stringOf(objectOf(body).message)
+    throw new Error(reason === null ? 'GitHub answered in an unexpected form' : `GitHub: ${reason}`)
+  }
+  const found = new Map<string, Details>()
+  for (const node of listOf(nodes)) {
+    const id = stringOf(node.id)
+    if (id !== null) found.set(id, detailsOf(node))
+  }
+  return found
+}
+
+/** null when the node is not a usable pull request; `failed` when GitHub errored on part of it. */
 export function pullRequestOf(node: Json, failed = false): PullRequest | null {
   const repository = objectOf(node.repository)
   const id = stringOf(node.id)
@@ -139,14 +214,13 @@ export function pullRequestOf(node: Json, failed = false): PullRequest | null {
   const updatedAt = Date.parse(stringOf(node.updatedAt) ?? '')
   if (id === null || url === null || repo === null || owner === null) return null
   if (typeof node.number !== 'number' || !Number.isFinite(updatedAt)) return null
-  // 押すとブラウザーで開くので、https 以外は受け付けない
+  // Pressing a row opens this URL in the browser
   if (!url.startsWith('https://')) return null
   return {
     id,
     number: node.number,
     url,
     title: toOneLine(stringOf(node.title) ?? '', TITLE_MAX),
-    branch: stringOf(node.headRefName),
     owner,
     repo,
     draft: node.isDraft === true,
@@ -158,9 +232,10 @@ export function pullRequestOf(node: Json, failed = false): PullRequest | null {
     requested: reviewersOf(node.reviewRequests),
     opinions: reviewsOf(node.latestOpinionatedReviews),
     latest: reviewsOf(node.latestReviews),
-    unresolved: nodesOf(node.reviewThreads).filter((thread) => thread.isResolved === false).length,
-    moreUnresolved: !complete(node.reviewThreads),
     viewerReview: reviewStateOf(objectOf(node.viewerLatestReview).state),
+    viewerReviewedAt: timeOf(objectOf(node.viewerLatestReview).submittedAt),
+    lastCommitAt: timeOf(objectOf(nodesOf(node.commits)[0]?.commit).committedDate),
+    ...detailsOf(node),
     incomplete:
       failed ||
       !complete(node.reviewRequests) ||
@@ -172,19 +247,17 @@ export function pullRequestOf(node: Json, failed = false): PullRequest | null {
 export interface Page {
   viewer: string
   total: number
-  // 続きがあるときの目印
+  // Cursor for the next page
   next: string | null
   prs: PullRequest[]
-  // 行にできなかった数（見る権限がない、など）
   unreadable: number
-  // GitHub が伝えてきた失敗。応答の一部だけが読めたときにも入る
+  // Also set on a partial answer
   errors: string[]
 }
 
 /**
- * GitHub が一部を読めなかった PR の、応答の中での位置。
- * 読めなかった項目は null で届き、もともと空のものと見分けがつかない。
- * 依頼中のレビュアーの名前だけは別で、見えないチームとして扱えるので数えない。
+ * Indexes of the nodes GitHub failed to read part of: a failed field arrives as null, which looks
+ * like an empty one. A requested reviewer's name is the exception, read as a hidden team.
  */
 function failedNodes(errors: Json[]): Set<number> {
   const failed = new Set<number>()
@@ -196,7 +269,7 @@ function failedNodes(errors: Json[]): Set<number> {
   return failed
 }
 
-/** 応答の全文を読む。使えるものがなければ、理由を Error で投げる。 */
+/** Throws, with a reason for the user, when nothing usable came back. */
 export function parsePage(text: string): Page {
   let body: unknown
   try {
@@ -210,7 +283,7 @@ export function parsePage(text: string): Page {
   const viewer = stringOf(objectOf(data.viewer).login)
   const search = objectOf(data.search)
   if (viewer === null || !Array.isArray(search.nodes)) {
-    // トークンが無効なときなどは、errors ではなく message だけが届く
+    // A bad token gets a bare `message`, not `errors`
     const reason = errors[0] ?? stringOf(objectOf(body).message)
     throw new Error(reason === null ? 'GitHub answered in an unexpected form' : `GitHub: ${reason}`)
   }
@@ -237,15 +310,14 @@ const OWNER = /^[A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9_])?$/
 const REPO = /^[A-Za-z0-9._-]+$/
 
 export interface Targets {
-  // 検索の文に足す指定。空なら、すべてが対象
+  // Empty means everything
   qualifiers: string[]
-  // 読めなかった書き方
   invalid: string[]
 }
 
 /**
- * 設定に書かれた対象。「owner」「owner/*」「owner/repo」を、空白、改行、カンマで区切って並べる。
- * 検索の文にそのまま入るので、決まった文字だけを通す。
+ * `owner`, `owner/*` or `owner/repo`, separated by spaces, commas or new lines. They go straight
+ * into the search query, so only a strict character set passes.
  */
 export function parseTargets(text: string): Targets {
   const targets: Targets = { qualifiers: [], invalid: [] }
@@ -261,7 +333,6 @@ export function parseTargets(text: string): Targets {
 
 const BASE = 'is:pr is:open archived:false sort:updated-desc'
 
-/** 3 つの検索。自分の PR、自分に来ている依頼、自分がレビューした PR。 */
 export function searchesFor(qualifiers: readonly string[]) {
   const of = (condition: string) => [BASE, condition, ...qualifiers].join(' ')
   return {

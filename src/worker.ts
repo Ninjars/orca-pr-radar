@@ -1,19 +1,19 @@
-// プラグインのワーカー。GitHub から集めたものを覚えておき、パネルに渡す。
-// いつ取りに行くかは、パネルが頼む（見えていない間は取らない）。
+// Fetches on a timer and on the panel's request, keeps the result, and drives the status bar
+// and notifications.
 
 import type { OrcaWorkerApi } from 'orca/worker'
 import { type Collected, collect } from './collect.ts'
 import { createGh, type GitHub } from './gh.ts'
 import { parseTargets } from './github.ts'
-import type { PrsState } from './protocol.ts'
+import type { PrRow, PrsState } from './protocol.ts'
 import { toOneLine } from './text.ts'
 
-/** 利用者に見せる説明の長さの上限。 */
 const MESSAGE_MAX = 300
-/** コンフリクトの計算が終わっていないときに、1 回だけ聞き直すまでの待ち時間（ミリ秒）。 */
+// Wait before the one re-fetch for conflicts GitHub had not computed yet
 const DEFAULT_SETTLE_MS = 4000
-
-/** パネルに一度に送れる大きさ（Orca の上限は 256 KiB）。 */
+// Three searches per fetch: far under GitHub's rate limits
+const POLL_MS = 2 * 60 * 1000
+// Orca's limit for a panel post is 256 KiB
 const POST_MAX_BYTES = 240 * 1024
 
 const STARTING: PrsState = {
@@ -22,7 +22,7 @@ const STARTING: PrsState = {
   warning: null,
   mine: [],
   reviews: [],
-  omitted: { mine: 0, reviews: 0 },
+  omitted: 0,
   fetchedAt: null,
   fetching: false,
 }
@@ -35,7 +35,30 @@ export interface Worker {
 
 export interface WorkerOptions {
   settleMs?: number
+  // Off when unset, so tests fetch only when asked
+  pollMs?: number
 }
+
+const STATUS_ID = 'prs'
+const NOTIFY_MAX_LINES = 5
+// Orca refuses a longer tooltip, and with it the whole status bar update
+const TOOLTIP_MAX = 256
+
+const clip = (text: string, max: number) =>
+  text.length <= max ? text : `${text.slice(0, max - 1)}…`
+
+// Keyed by reason, so a new reason on the same PR counts as new
+const attentionOf = (state: PrsState): Map<string, PrRow> =>
+  new Map(
+    [...state.mine, ...state.reviews]
+      .filter((r) => r.attention)
+      .map((r) => [`${r.id}:${r.alertKey}`, r]),
+  )
+
+const VERB = { approved: 'approved', changes: 'requested changes', commented: 'commented' }
+
+const newestReviews = (state: PrsState) =>
+  new Map(state.mine.map((row) => [row.id, Math.max(0, ...row.submitted.map((r) => r.at))]))
 
 const messageOf = (error: unknown) =>
   toOneLine(error instanceof Error ? error.message : String(error), MESSAGE_MAX)
@@ -48,16 +71,20 @@ export function createWorker(
   const settleMs = options.settleMs ?? DEFAULT_SETTLE_MS
   let state = STARTING
   let disposed = false
-  // 設定が変わるたびに増やす番号。前の設定で取ったものを、これで見分けて捨てる
+  // Bumped on a settings change, so a fetch started under the old settings is dropped
   let generation = 0
   let github: GitHub | null = null
   let running: Promise<void> | null = null
   let known: Collected['mergeable'] = new Map()
+  let cached: Collected['details'] = new Map()
   let stopWaiting: () => void = () => undefined
+  // null until the first fetch, so what is already true at startup does not notify
+  let noticed: Set<string> | null = null
+  let reviewedAt = new Map<string, number>()
 
   const publish = (next: Partial<PrsState>) => {
     state = { ...state, ...next }
-    // 大きすぎるときは送らない。パネルは prs.refresh の答え（上限 1 MiB）でも受け取る
+    // Too big to post; the panel still gets it as the prs.refresh answer (1 MiB limit)
     if (Buffer.byteLength(JSON.stringify(state)) > POST_MAX_BYTES) return
     orca.panels.post('prs.changed', state)
   }
@@ -67,20 +94,68 @@ export function createWorker(
     return typeof value === 'string' ? value : ''
   }
 
+  const logFailure = (what: string) => (error: unknown) =>
+    orca.log(`${what} failed: ${messageOf(error)}`)
+
+  const announce = async () => {
+    const now = attentionOf(state)
+    const count = new Set([...now.values()].map((row) => row.id)).size
+    void orca.host
+      .call('statusBar.update', {
+        id: STATUS_ID,
+        text: count === 0 ? 'PRs' : count === 1 ? '1 PR needs you' : `${count} PRs need you`,
+        tone: count === 0 ? 'neutral' : 'warning',
+        tooltip: clip(
+          [...now.values()].map((row) => `${row.repo} #${row.number}: ${row.note}`).join('\n') ||
+            'Nothing needs you',
+          TOOLTIP_MAX,
+        ),
+      })
+      .catch(logFailure('statusBar.update'))
+    const primed = noticed !== null
+    const fresh = [...now].filter(([key]) => !noticed?.has(key)).map(([, row]) => row)
+    // Only on PRs seen before; one in `fresh` is already announced, with its reason
+    const reviews = state.mine.flatMap((row) => {
+      const before = reviewedAt.get(row.id)
+      if (before === undefined || fresh.includes(row)) return []
+      return row.submitted.filter((r) => r.at > before).map((r) => ({ row, review: r }))
+    })
+    noticed = new Set(now.keys())
+    reviewedAt = newestReviews(state)
+    if (!primed) return
+    const events = [
+      ...fresh.map((row) => ({ lead: row.headline, row })),
+      ...reviews.map(({ row, review }) => ({ lead: `${review.login} ${VERB[review.state]}`, row })),
+    ]
+    if (events.length === 0 || (await orca.settings.get('notify')) === false) return
+    const [only] = events
+    const lines = events.map(({ lead, row }) => `${lead} · ${row.repo} · ${row.title}`)
+    void orca.host
+      .call('notifications.show', {
+        title: events.length === 1 && only ? only.lead : `${events.length} pull request updates`,
+        body:
+          events.length === 1 && only
+            ? `${only.row.repo} · ${only.row.title}`
+            : [...lines.slice(0, NOTIFY_MAX_LINES), lines.length > NOTIFY_MAX_LINES ? '…' : null]
+                .filter((line) => line !== null)
+                .join('\n'),
+      })
+      .catch(logFailure('notifications.show'))
+  }
+
   const wait = () =>
     new Promise<void>((resolve) => {
       const timer = setTimeout(resolve, settleMs)
-      // 止めるときは、待つのをやめて、取りに行かずに終わる
       stopWaiting = () => {
         clearTimeout(timer)
         resolve()
       }
     })
 
-  /** 1 回取って、出す。コンフリクトの計算待ちがあれば true。 */
+  /** true when some conflicts were not computed yet. */
   const fetchOnce = async (current: () => boolean): Promise<boolean> => {
     const { qualifiers, invalid } = parseTargets(await setting('targets'))
-    // 1 つも読めないときに「すべて」を出すと、絞ったつもりの人を驚かせる
+    // Showing everything would surprise someone who meant to narrow it down
     if (invalid.length > 0 && qualifiers.length === 0) {
       throw new Error(`Could not read the targets setting: ${invalid.join(', ')}`)
     }
@@ -88,9 +163,15 @@ export function createWorker(
     if (command.includes('\0')) throw new Error('The path of the gh command is invalid')
     if (!current()) return false
     github ??= connect(command)
-    const { mergeable, unsettled, ...found } = await collect(github, qualifiers, known)
+    const { mergeable, unsettled, details, ...found } = await collect(
+      github,
+      qualifiers,
+      known,
+      cached,
+    )
     if (!current()) return false
     known = mergeable
+    cached = details
     const ignored = invalid.length > 0 ? `Ignored targets: ${invalid.join(', ')}` : null
     const warnings = [ignored, found.warning].filter((text) => text !== null)
     publish({
@@ -100,6 +181,8 @@ export function createWorker(
       warning: warnings.length > 0 ? toOneLine(warnings.join('. '), MESSAGE_MAX) : null,
       fetchedAt: Date.now(),
     })
+    // The rows are fetched; a notification failure must not turn that into a problem
+    await announce().catch(logFailure('announce'))
     return unsettled
   }
 
@@ -115,14 +198,14 @@ export function createWorker(
     } catch (error) {
       if (!current()) return
       orca.log(`Could not fetch: ${messageOf(error)}`)
-      // 前に取れた行は残す。古いことは、パネルが problem を見て知らせる
+      // Earlier rows stay; the panel flags them as stale
       publish({ status: 'problem', problem: messageOf(error) })
     } finally {
       if (current()) publish({ fetching: false })
     }
   }
 
-  /** 取りに行く。もう取りに行っていれば、それを待つ。 */
+  /** Joins a fetch already running. */
   const refresh = (): Promise<void> => {
     if (running !== null) return running
     const started: Promise<void> = run().finally(() => {
@@ -145,23 +228,31 @@ export function createWorker(
     orca.panels.handle('prs.refresh', async (input) => {
       const maxAgeMs = Number(input?.maxAgeMs)
       const age = state.fetchedAt === null ? Number.POSITIVE_INFINITY : Date.now() - state.fetchedAt
-      // 時計が戻ったときは、新しいとみなさない
+      // A clock that went backwards does not count as fresh
       const fresh = state.status === 'ready' && age >= 0 && age < maxAgeMs
       if (!fresh || running !== null) await refresh()
       return state
     }),
-    orca.settings.onDidChange(() => {
-      // 前の設定で取ったものは出さない
+    orca.settings.onDidChange((change) => {
+      if (change.key === 'notify') return
       stopCurrent()
       known = new Map()
+      cached = new Map()
+      noticed = null
+      reviewedAt = new Map()
       state = STARTING
       void refresh()
     }),
   ]
 
+  const poll =
+    options.pollMs === undefined ? null : setInterval(() => void refresh(), options.pollMs)
+  if (poll !== null) void refresh()
+
   return {
     dispose() {
       disposed = true
+      if (poll !== null) clearInterval(poll)
       for (const disposable of disposables) disposable.dispose()
       stopCurrent()
     },
@@ -171,7 +262,7 @@ export function createWorker(
 let active: Worker | null = null
 
 export default function activate(orca: OrcaWorkerApi): void {
-  active = createWorker(orca, (command) => createGh({ command }))
+  active = createWorker(orca, (command) => createGh({ command }), { pollMs: POLL_MS })
 }
 
 export function deactivate(): void {

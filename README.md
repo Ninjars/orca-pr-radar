@@ -1,215 +1,102 @@
-# PRs for Orca
+# PR Radar for Orca
 
-[日本語](README.ja.md)
+An [Orca](https://github.com/stablyai/orca) plugin that shows your open pull requests and the reviews asked of you, across every repository, in a section per repository, and flags what needs you.
 
-A plugin for [Orca](https://github.com/stablyai/orca) that lists your GitHub pull requests, and the reviews requested from you, by what to do next.
+Forked from [shakechi/orca-prs](https://github.com/shakechi/orca-prs) (MIT). The upstream history is kept, so `git fetch upstream` still works.
 
-<img src="docs/images/my-prs.png" width="400" alt="The My PRs tab. Pull requests are grouped under Fix, Todo, Waiting and Merge">
+## What needs you
 
-*All screenshots show fictional data.*
+Colours follow GitHub's: red is blocked, yellow is a conversation waiting on you, green is ready.
 
-## Features
+| Row | Colour | Why |
+| --- | --- | --- |
+| **Fix**: your PR | red | Changes requested, failing CI or a merge conflict |
+| **Reply**: your PR | yellow | **Unanswered comments**: an unresolved review thread where someone else spoke last, or a conversation comment newer than your last comment, review or commit |
+| **Review**: someone else's PR | yellow | Your review (or your team's) is requested. `Re-requested` when you have reviewed it before, plus `New commits` when they pushed since your review |
+| **Review**: a PR you reviewed | yellow | The author (or anyone) **replied** in a thread you started and it is still unresolved |
+| **Merge**: your PR | green | Approved and ready |
 
-- Groups your open pull requests from every repository into **Fix**, **Todo**, **Waiting** and **Merge**.
-- Lists the reviews requested from you, and the reviews you are waiting on the author for, in a second tab.
-- Shows the reason for each state: changes requested, failed CI, a conflict, or who you are waiting for.
-- Opens the pull request in your browser when you press a row.
-- Reads GitHub only. It never changes a pull request.
+Fix, Reply and Review count as needing you. The rest are grey and informational: **Todo** (draft, or no review requested yet), **Waiting** (on your reviewers), **Reviewed** (you asked for changes; waiting on the author).
+
+Bot comments are ignored. Comments from accounts GitHub does not mark as bots (such as `pr-machine-user`) count.
+
+## Where it shows up
+
+- **Panel**: a section per repository, the repositories that need you first. Inside each, rows that need you first, then by state, then newest. A **New** badge marks activity by someone else since you last opened that PR from the panel; **Mark n seen** clears them all.
+- **Status bar**: `n PRs need you`, with the reasons in its tooltip. Pressing it toggles the right sidebar.
+- **Desktop notification** for:
+  - a review requested from you, or re-requested after you reviewed again;
+  - a reply in a thread you started on someone else's PR;
+  - a review submitted on one of your PRs (`kato approved`, `kato requested changes`, `kato commented`);
+  - one of your PRs starting to need you, or needing you for a new reason (failing CI, a conflict, new unanswered comments).
+
+  Several at once arrive as one notification. Nothing already true when Orca starts is announced. Turn them off in **Settings → Plugins → PR Radar → Notify me**.
+
+  Orca shows plugin notifications with the system's default sound, not the custom sound chosen in Orca's notification settings, and prefixes the title with the plugin id. A plugin cannot change either.
+
+The worker fetches every 2 minutes in the background, whether or not the panel is open, plus when you open the panel or press refresh. Each fetch is three GitHub searches (`author:@me`, `review-requested:@me`, `reviewed-by:@me`), so a merged or closed PR drops out within 2 minutes. Review threads and comments are expensive in GitHub's GraphQL rate limit, which `gh` and Orca's own GitHub features share, so they are fetched separately: only for PRs updated since the last fetch, and for every PR at most every 10 minutes.
+
+**Hide drafts** and **Hide older than** apply to your own PRs only, and never hide a row that needs you.
+
+## Install (local)
+
+```sh
+cd /path/to/this/repo
+npm install
+npm run install-plugin                          # prints the access it asks for and a fingerprint
+npm run install-plugin -- --approve ap1-…       # installs
+```
+
+`install-plugin` copies the tracked files into `.dist/` and installs from there: Orca refuses a folder containing symlinks, and `node_modules/.bin` is full of them. Run it again after changing the code; the new files get a new fingerprint.
+
+Then open the bell icon at the top of the right sidebar.
 
 ## Requirements
 
 | | |
 | --- | --- |
-| Orca | 1.4.259 or later (checked on 1.4.271) |
-| OS | Checked on macOS. Linux has not been tested. Windows is not supported yet |
+| Orca | 1.4.259 or later (developed on 1.4.277) |
 | [GitHub CLI](https://cli.github.com/) | `gh`, signed in to github.com |
-
-GitHub Enterprise Server has not been tested.
-
-## Install
-
-### 1. Sign in to GitHub CLI
-
-Install `gh` if you do not have it. On macOS with Homebrew:
-
-```sh
-brew install gh
-```
-
-Then sign in and check the result:
-
-```sh
-gh auth login
-gh auth status
-```
-
-### 2. Add the plugin
-
-PRs is in the Orca community catalog ([directory page](https://orca.dev/plugins/shakechi/orca-prs)). In Orca:
-
-1. Open **Settings → Plugins**. If plugins are off, turn them on first.
-2. Search for `PRs` and press **Review & install** on the one published by shakechi.
-3. Read the access it asks for (see [Access and privacy](#access-and-privacy)), then press **Install & enable**.
-
-If PRs does not show up, choose **⋯ → Catalog sources…** and add `https://github.com/stablyai/orca-community-plugins.git` with the ref `main`.
-
-Or in a terminal:
-
-```sh
-orca plugin install shakechi.prs --catalog community
-```
-
-This first run installs nothing. It prints the access the plugin asks for and a command that ends with `--approve` and a fingerprint. Run that command to install.
-
-To install from this repository instead, choose **Add plugin → From a Git URL…** and paste `https://github.com/shakechi/orca-prs`, or run `orca plugin install shakechi/orca-prs`. A plugin installed this way is not updated automatically.
-
-### 3. Open the panel
-
-Press the bell icon at the top of the right sidebar.
-
-<img src="docs/images/sidebar-icon.png" width="254" alt="The bell icon, selected, at the top of the right sidebar">
-
-The first load takes a few seconds.
-
-## Using the panel
-
-### My PRs
-
-Pull requests you opened. The first rule that matches, from top to bottom, decides the state.
-
-| State | When | Whose turn |
-| --- | --- | --- |
-| **Fix** | Changes are requested, CI failed, or there is a conflict | Yours |
-| **Merge** | It has the approvals it needs | Yours |
-| **Waiting** | You requested a review, or someone left a review with comments only | Theirs |
-| **Todo** | Anything else, such as a review you have not requested yet | Yours |
-
-- A draft stays in **Todo** even with failed CI or a conflict. It moves to **Fix** only when changes are requested.
-- When you request a review again from the person who asked for changes, the pull request moves to **Waiting**.
-- A failed check counts as failed CI even if the check is not required.
-- In a repository where you merge without reviews, a pull request stays in **Todo**.
-
-### Reviews
-
-Pull requests other people opened. Those you approved are not listed.
-
-<img src="docs/images/reviews.png" width="400" alt="The Reviews tab, with pull requests under Review and Waiting">
-
-| State | When | Whose turn |
-| --- | --- | --- |
-| **Review** | A review is requested from you or your team | Yours |
-| **Waiting** | You requested changes or commented, and have not been asked to review again | Theirs |
-
-### Reading a row
-
-```
-● acme/api  retry-webhooks                                2d
-  Changes requested · 2 unresolved · Retry failed webhooks…
-```
-
-- First line: repository, branch, and time since the last update. The owner is left out for your own repositories. If the branch starts with the author's name, as in `mika/fix-login`, that part is left out.
-- Second line: the reason, then the title.
-- A filled dot (●) means it is your turn. A hollow dot (○) means you are waiting for someone.
-
-The number on each tab counts the pull requests where it is your turn.
-
-| Reason | Meaning |
-| --- | --- |
-| `Changes requested` | A reviewer asked for changes |
-| `2 unresolved` | Review threads that are not resolved |
-| `CI failed` / `CI running` / `CI passed` | Result of the checks on the last commit |
-| `No checks` | The last commit has no checks |
-| `Conflict` | It conflicts with the base branch |
-| `Draft` | It is a draft |
-| `jordan` | Waiting for a review from jordan. Three or more become `3 reviewers` |
-| `mika approved · jordan` | mika approved, and jordan's review is still pending |
-| `mika commented` | mika left comments only |
-| `More reviews needed` | Approved, but not by as many people as the repository requires |
-| `by mika` | Opened by mika (Reviews tab) |
-| `Not fully read` | Some of its data could not be read. It is never shown as **Merge** |
-
-### Filters
-
-<img src="docs/images/filters.png" width="400" alt="Hide drafts and 30d are on. The panel says 5 hidden by filters">
-
-- **Hide drafts** hides drafts.
-- **Hide older than 7d / 14d / 30d** hides pull requests not updated for that many days. Press the selected one again to show them.
-
-Filters apply to every state in **My PRs** and are remembered. They do not apply to **Reviews**. Each state shows five rows at first; press **Show n more** for the rest.
-
-### Updates
-
-While the panel is visible, it checks about once a minute and fetches again when the data is more than five minutes old. Right after you open a panel that was hidden for a while, it can show old data until that check. Press the button at the top right to fetch now. It reads up to the 200 most recently updated pull requests per search and tells you how many it left out.
 
 ## Settings
 
-Open **Settings → Plugins → PRs**.
-
 | Setting | What it does |
 | --- | --- |
-| Repositories to show | Limits the list to these owners or repositories, for example `acme` or `acme/api`. Separate them with spaces, commas or new lines. Empty shows all. A name that does not exist matches nothing |
-| Path to the gh command | Full path to `gh`, for example `/opt/homebrew/bin/gh`. Empty finds it on PATH |
+| Repositories to show | Limits the list to these owners or repositories, for example `acme` or `acme/api`. Empty shows all |
+| Path to the gh command | Full path to `gh`. Empty finds it on PATH |
+| Notify me | Desktop notifications when a pull request starts needing you |
 
 ## Access and privacy
 
-- The plugin runs a worker, so Orca asks you to approve it. The worker is a Node.js process with your user account's access to the machine. Install it only if you trust the source.
-- The worker runs `gh api graphql` with read-only queries. The sign-in stays in `gh`; the plugin does not receive or store a token.
-- It does not send your data anywhere except GitHub.
-- The only Orca permission it asks for is to read and change its own settings.
+- The plugin runs a worker: a Node.js process with your user account's access to the machine.
+- The worker runs `gh api graphql` with read-only queries. The sign-in stays in `gh`; the plugin never sees a token.
+- It sends nothing anywhere except GitHub.
+- Orca permissions: read and change its own settings, and show desktop notifications.
 
-## Troubleshooting
-
-<img src="docs/images/signed-out.png" width="400" alt="The panel says gh is not signed in to GitHub">
-
-| Message | What to do |
-| --- | --- |
-| `gh is not signed in to GitHub` | Run `gh auth login` in a terminal, then press the refresh button |
-| `The gh command (gh) was not found` | Install GitHub CLI. If it is installed, set **Path to the gh command** to the output of `which gh` |
-| `GitHub: Bad credentials` | Run `gh auth login` again |
-| `GitHub did not answer in time` | Check your connection and press the refresh button |
-| `Could not read the targets setting` | Fix **Repositories to show**. Use `owner` or `owner/repo` |
-| `Ignored targets` | Those entries could not be read. The rest are used |
-| `1 pull request could not be read` | GitHub did not return some of the data. A reason from GitHub, if any, follows the message |
-| A pull request is missing | Check **Repositories to show**, the filters, and whether `gh auth status` shows the right account |
-
-`orca plugin logs shakechi.prs` shows what the worker recorded.
-
-## Update and uninstall
-
-A plugin installed from the catalog is updated automatically while **Update plugins automatically** is on, which is the default. To update or uninstall it yourself:
-
-```sh
-orca plugin update shakechi.prs
-orca plugin uninstall shakechi.prs
-```
-
-You can do both in **Settings → Plugins** too.
+`orca plugin logs local.pr-radar` shows what the worker recorded.
 
 ## Development
 
-There is no build step. Orca transpiles the files in `src/` when it loads them.
+There is no build step. Orca transpiles `src/` when it loads it.
 
 ```sh
-git clone https://github.com/shakechi/orca-prs
-cd orca-prs
 npm install
-orca plugin dev load .     # load this folder into Orca (asks for approval)
+orca plugin dev load .     # asks for approval
 npm run check              # types, lint, manifest, tests and panel checks
 ```
 
 | File | Role |
 | --- | --- |
-| `src/panel.tsx` | Draws the panel. Order and filters live here |
-| `src/worker.ts` | Decides when to fetch and keeps the result |
+| `src/panel.tsx` | Draws the panel: sections, order, filters, the New marker |
+| `src/worker.ts` | When to fetch; status bar and notifications |
 | `src/collect.ts` | Runs the three searches and turns them into rows |
-| `src/github.ts` | Search queries and reading the answers |
-| `src/classify.ts` | Decides the state and the reason. Examples are in `src/classify.test.ts` |
+| `src/github.ts` | The GraphQL query and reading its answer |
+| `src/classify.ts` | Each row's state and reason. Examples in `src/classify.test.ts` |
 | `src/gh.ts` | Runs `gh` |
-| `src/text.ts` | Trims text to one line |
-| `fixtures/` | Stand-ins for `gh` used by tests and checks. They do not contact GitHub |
+| `fixtures/` | A fake `gh` for tests and `orca plugin check` |
 
-Text in the panel is English. Comments in the code are Japanese.
+Upstream's code comments are in Japanese; comments added in this fork are in English.
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). The panel icon is [Lucide](https://lucide.dev)'s `satellite-dish` ([ISC](https://lucide.dev/license)).
