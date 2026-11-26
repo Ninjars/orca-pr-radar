@@ -17,4 +17,11 @@ export default defineCheck({
   empty: using('gh-empty.mjs'),
   signedOut: using('gh-signed-out.mjs'),
   missing: using('no-such-gh'),
+  // The README and catalog screenshots: activity in the last two hours shows as New
+  showcase: {
+    ...using('gh-showcase.mjs'),
+    persisted: {
+      plugin: { collapsedRepos: ['acme/design-system'], since: Date.now() - 2 * 60 * 60 * 1000 },
+    },
+  },
 })

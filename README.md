@@ -2,6 +2,8 @@
 
 An [Orca](https://github.com/stablyai/orca) plugin that shows your open pull requests and the reviews asked of you, across every repository, in a section per repository, and flags what needs you.
 
+![The PR Radar panel: one repository expanded with pull requests in every state, another collapsed](assets/screenshot-dark.png)
+
 Forked from [shakechi/orca-prs](https://github.com/shakechi/orca-prs) (MIT). The upstream history is kept, so `git fetch upstream` still works.
 
 ## What needs you
@@ -38,18 +40,29 @@ The worker fetches every 2 minutes in the background, whether or not the panel i
 
 **Hide drafts** and **Hide older than** apply to your own PRs only, and never hide a row that needs you.
 
-## Install (local)
+## Install
+
+In Orca, open **Settings → Plugins**, search for **PR Radar** and press **Review & install**. Or in a terminal:
 
 ```sh
-cd /path/to/this/repo
+orca plugin install ninjars.pr-radar
+```
+
+The first run installs nothing: it lists the access PR Radar asks for and prints the same command with `--approve <fingerprint>`. Run that to install. PR Radar then appears as a satellite dish at the top of the right sidebar.
+
+It needs the [GitHub CLI](https://cli.github.com/), signed in: `gh auth login`.
+
+### From source
+
+```sh
+git clone https://github.com/Ninjars/orca-pr-radar
+cd orca-pr-radar
 npm install
-npm run install-plugin                          # prints the access it asks for and a fingerprint
+npm run install-plugin                          # lists the access and a fingerprint
 npm run install-plugin -- --approve ap1-…       # installs
 ```
 
-`install-plugin` copies the tracked files into `.dist/` and installs from there: Orca refuses a folder containing symlinks, and `node_modules/.bin` is full of them. Run it again after changing the code; the new files get a new fingerprint.
-
-Then open the bell icon at the top of the right sidebar.
+`install-plugin` copies the tracked files into `.dist/` and installs from there, because Orca refuses a folder containing symlinks and `node_modules/.bin` is full of them. Run it again after changing the code; changed files get a new fingerprint.
 
 ## Requirements
 
@@ -94,8 +107,7 @@ npm run check              # types, lint, manifest, tests and panel checks
 | `src/classify.ts` | Each row's state and reason. Examples in `src/classify.test.ts` |
 | `src/gh.ts` | Runs `gh` |
 | `fixtures/` | A fake `gh` for tests and `orca plugin check` |
-
-Upstream's code comments are in Japanese; comments added in this fork are in English.
+| `scripts/compose-images.py` | Lays the `showcase` scenario's shots out as the catalog images |
 
 ## License
 

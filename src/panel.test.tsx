@@ -239,7 +239,7 @@ test('opening fetches if stale; the button always fetches', async () => {
 })
 
 test('a worker post redraws', async () => {
-  const { view, shows, close } = await open()
+  const { view, close } = await open()
   await view.post('prs.changed', ready({ mine: [row('one-1', 'merge')] }))
   assert.ok(view.find({ testId: 'one-1' }))
   assert.ok(!view.find({ testId: 'api-482' }))
@@ -276,7 +276,7 @@ test('a worker that dies mid-fetch leaves the button pressable', async () => {
 })
 
 test('a restarted worker does not blank the rows', async () => {
-  const { view, shows, close } = await open()
+  const { view, close } = await open()
   await view.post('prs.changed', { ...STARTING, fetching: true })
   assert.ok(view.find({ testId: 'api-482' }))
   assert.ok(view.find({ label: 'Updating' }))

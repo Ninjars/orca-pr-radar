@@ -4,6 +4,26 @@
   "name": "PR Radar",
   "version": "0.2.0",
   "description": "Your open pull requests and the reviews asked of you, across every repository, in a section per repository. Flags what needs you: failing checks, conflicts, comments waiting for your reply, re-requested reviews and replies to your review. Reads GitHub through the gh command.",
+  "author": {
+    "name": "Ninjars",
+    "url": "https://github.com/Ninjars"
+  },
+  "repository": "https://github.com/Ninjars/orca-pr-radar",
+  "license": "MIT",
+  "cover": {
+    "path": "assets/cover.png",
+    "alt": "PR Radar: open pull requests grouped by repository, coloured red to fix, yellow to reply or review, green to merge."
+  },
+  "screenshots": [
+    {
+      "path": "assets/screenshot-dark.png",
+      "alt": "The PR Radar panel in the dark theme: one repository expanded with pull requests in every state, another collapsed."
+    },
+    {
+      "path": "assets/screenshot-light.png",
+      "alt": "The PR Radar panel in the light theme: one repository expanded with pull requests in every state, another collapsed."
+    }
+  ],
   "engines": {
     "orca": ">=1.4.274"
   },
