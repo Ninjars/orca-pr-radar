@@ -66,7 +66,12 @@ function ready(overrides: Partial<PrsState> = {}): PrsState {
 
 const STARTING = ready({ status: 'starting', mine: [], reviews: [], fetchedAt: null })
 
-async function open(state: PrsState = ready(), persisted: Record<string, unknown> = {}) {
+async function open(
+  state: PrsState = ready(),
+  persisted: Record<string, unknown> = {},
+  // Whether the worker finds the PR already open in a tab
+  focused = false,
+) {
   const asked: number[] = []
   const host = mockHost({
     requests: {
@@ -75,6 +80,7 @@ async function open(state: PrsState = ready(), persisted: Record<string, unknown
         asked.push(maxAgeMs)
         return state
       },
+      'pr.focus': () => focused,
     },
     results: { 'shell.openExternal': { opened: true } },
   })
@@ -173,6 +179,13 @@ test('pressing a row opens the PR in the browser', async () => {
   assert.deepEqual(host.callsOf('shell.openExternal'), [
     { url: 'https://github.com/acme/api/pull/482' },
   ])
+  await close()
+})
+
+test('a PR already open in a tab is brought forward instead of opened again', async () => {
+  const { view, host, close } = await open(ready(), {}, true)
+  await view.press({ testId: 'api-482' })
+  assert.deepEqual(host.callsOf('shell.openExternal'), [])
   await close()
 })
 

@@ -2,6 +2,7 @@
 // and notifications.
 
 import type { OrcaWorkerApi } from 'orca/worker'
+import { focusChromeTab } from './chrome.ts'
 import { type Collected, collect } from './collect.ts'
 import { createGh, type GitHub } from './gh.ts'
 import { parseTargets } from './github.ts'
@@ -37,6 +38,7 @@ export interface WorkerOptions {
   settleMs?: number
   // Off when unset, so tests fetch only when asked
   pollMs?: number
+  focusTab?: (url: string) => Promise<boolean>
 }
 
 const STATUS_ID = 'prs'
@@ -69,6 +71,7 @@ export function createWorker(
   options: WorkerOptions = {},
 ): Worker {
   const settleMs = options.settleMs ?? DEFAULT_SETTLE_MS
+  const focusTab = options.focusTab ?? focusChromeTab
   let state = STARTING
   let disposed = false
   // Bumped on a settings change, so a fetch started under the old settings is dropped
@@ -233,6 +236,13 @@ export function createWorker(
       if (!fresh || running !== null) await refresh()
       return state
     }),
+    // Any failure (Chrome not installed, permission denied) means the panel opens a new tab
+    orca.panels.handle('pr.focus', (input) =>
+      focusTab(String(input?.url)).catch((error: unknown) => {
+        orca.log(`Could not look for an open tab: ${messageOf(error)}`)
+        return false
+      }),
+    ),
     orca.settings.onDidChange((change) => {
       if (change.key === 'notify') return
       stopCurrent()

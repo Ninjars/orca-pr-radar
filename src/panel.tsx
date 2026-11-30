@@ -170,7 +170,9 @@ async function openInBrowser(row: PrRow): Promise<void> {
   const state = read(prs)
   markSeen([row.id], state === null ? [] : [...state.mine, ...state.reviews])
   try {
-    await shell.openExternal(row.url)
+    // An older worker without pr.focus also lands on a new tab
+    const focused = await plugin.request('pr.focus', { url: row.url }).catch(() => false)
+    if (!focused) await shell.openExternal(row.url)
     set(openFailure, null)
   } catch (error) {
     set(openFailure, messageOf(error))

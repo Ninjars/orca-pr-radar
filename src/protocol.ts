@@ -47,6 +47,8 @@ declare module 'orca' {
     'prs.get': { output: PrsState }
     /** Fetches unless the last fetch is younger than maxAgeMs. */
     'prs.refresh': { input: { maxAgeMs: number }; output: PrsState }
+    /** Brings forward a browser tab already showing url; false when there is none. */
+    'pr.focus': { input: { url: string }; output: boolean }
   }
   interface PluginPanelEvents {
     'prs.changed': PrsState
