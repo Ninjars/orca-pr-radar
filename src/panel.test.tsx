@@ -73,6 +73,7 @@ async function open(
   focused = false,
 ) {
   const asked: number[] = []
+  const focusAsked: string[] = []
   const host = mockHost({
     requests: {
       'prs.get': () => state,
@@ -80,7 +81,10 @@ async function open(
         asked.push(maxAgeMs)
         return state
       },
-      'pr.focus': () => focused,
+      'prs.focus': ({ url }: { url: string }) => {
+        focusAsked.push(url)
+        return focused
+      },
     },
     results: { 'shell.openExternal': { opened: true } },
   })
@@ -91,7 +95,7 @@ async function open(
     assert.deepEqual(view.warnings, [])
     await view.unmount()
   }
-  return { view, host, asked, shows, close }
+  return { view, host, asked, focusAsked, shows, close }
 }
 
 const lists = (view: Awaited<ReturnType<typeof open>>['view']) =>
@@ -183,8 +187,9 @@ test('pressing a row opens the PR in the browser', async () => {
 })
 
 test('a PR already open in a tab is brought forward instead of opened again', async () => {
-  const { view, host, close } = await open(ready(), {}, true)
+  const { view, host, focusAsked, close } = await open(ready(), {}, true)
   await view.press({ testId: 'api-482' })
+  assert.deepEqual(focusAsked, ['https://github.com/acme/api/pull/482'])
   assert.deepEqual(host.callsOf('shell.openExternal'), [])
   await close()
 })

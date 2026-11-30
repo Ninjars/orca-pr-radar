@@ -41,6 +41,10 @@ export interface PrsState {
   fetching: boolean
 }
 
+// How long the worker waits for the browsers, long enough to answer macOS's Automation prompt.
+// The panel waits a little longer, so it never opens a second tab while the script still runs
+export const FOCUS_TIMEOUT_MS = 30_000
+
 declare module 'orca' {
   interface PluginRequests {
     /** What the worker has now, without fetching. */
@@ -48,7 +52,7 @@ declare module 'orca' {
     /** Fetches unless the last fetch is younger than maxAgeMs. */
     'prs.refresh': { input: { maxAgeMs: number }; output: PrsState }
     /** Brings forward a browser tab already showing url; false when there is none. */
-    'pr.focus': { input: { url: string }; output: boolean }
+    'prs.focus': { input: { url: string }; output: boolean }
   }
   interface PluginPanelEvents {
     'prs.changed': PrsState

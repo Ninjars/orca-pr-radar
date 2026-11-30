@@ -26,7 +26,13 @@ import {
   Toolbar,
   update,
 } from 'orca'
-import type { MineState, PrRow, PrsState, ReviewState } from './protocol.ts'
+import {
+  FOCUS_TIMEOUT_MS,
+  type MineState,
+  type PrRow,
+  type PrsState,
+  type ReviewState,
+} from './protocol.ts'
 
 const ANY_AGE = 'any'
 const AGE_CHOICES = [7, 14, 30]
@@ -170,8 +176,10 @@ async function openInBrowser(row: PrRow): Promise<void> {
   const state = read(prs)
   markSeen([row.id], state === null ? [] : [...state.mine, ...state.reviews])
   try {
-    // An older worker without pr.focus also lands on a new tab
-    const focused = await plugin.request('pr.focus', { url: row.url }).catch(() => false)
+    // An older worker without prs.focus also lands on a new tab
+    const focused = await plugin
+      .request('prs.focus', { url: row.url }, { timeoutMs: FOCUS_TIMEOUT_MS + 5_000 })
+      .catch(() => false)
     if (!focused) await shell.openExternal(row.url)
     set(openFailure, null)
   } catch (error) {

@@ -3,11 +3,10 @@
 // for Automation permission for Orca, once per browser.
 
 import { execFile } from 'node:child_process'
+import { FOCUS_TIMEOUT_MS } from './protocol.ts'
 
-// Long enough for someone to answer the Automation permission prompt
-const TIMEOUT_MS = 30_000
-
-// These share Chrome's scripting dictionary. Earlier ones win when several have the PR open
+// These share Chrome's scripting dictionary. Earlier ones win when several have the PR open.
+// Keep the list in README.md ("Opening a PR") in step
 const BROWSERS = [
   'com.google.Chrome',
   'com.google.Chrome.beta',
@@ -22,30 +21,32 @@ const BROWSERS = [
 // The URL comes in as an argument, never spliced into the script. A tab on the PR's /files,
 // /commits or #comment counts; /pull/12 must not match /pull/123. Checking running() first
 // keeps it from launching a browser or asking for permission for one that is closed.
-const SCRIPT = `function run([target, ...ids]) {
+export const SCRIPT = `function run([target, ...ids]) {
   target = target.toLowerCase()
   const shows = (url) =>
     url === target || ['/', '#', '?'].some((c) => url.startsWith(target + c))
+  let failure = null
   for (const id of ids) {
-    let app
     try {
-      app = Application(id)
+      const app = Application(id)
       if (!app.running()) continue
+      for (const w of app.windows()) {
+        const i = w.tabs.url().findIndex((url) => shows(String(url).toLowerCase()))
+        if (i < 0) continue
+        w.activeTabIndex = i + 1
+        // Raising the window only switches to its desktop (and display) once the browser is in
+        // front; raised first, macOS would show whichever of its windows is already on screen
+        app.activate()
+        for (let n = 0; n < 20 && !app.frontmost(); n++) delay(0.05)
+        w.index = 1
+        return 'focused'
+      }
     } catch (e) {
-      continue // Not installed
-    }
-    for (const w of app.windows()) {
-      const i = w.tabs.url().findIndex((url) => shows(String(url).toLowerCase()))
-      if (i < 0) continue
-      w.activeTabIndex = i + 1
-      // Raising the window only switches to its desktop (and display) once the browser is in
-      // front; raised first, macOS would show whichever of its windows is already on screen
-      app.activate()
-      for (let n = 0; n < 20 && !app.frontmost(); n++) delay(0.05)
-      w.index = 1
-      return 'focused'
+      // Not installed, or Automation declined for this browser: the others still get asked
+      if (!String(e).includes("can't be found")) failure = e
     }
   }
+  if (failure !== null) throw failure
   return 'none'
 }`
 
@@ -56,10 +57,14 @@ export function focusBrowserTab(url: string): Promise<boolean> {
     execFile(
       'osascript',
       ['-l', 'JavaScript', '-e', SCRIPT, url, ...BROWSERS],
-      { timeout: TIMEOUT_MS },
-      (error, stdout) => {
+      // A script that ignores SIGTERM must not outlive the timeout
+      { timeout: FOCUS_TIMEOUT_MS, killSignal: 'SIGKILL' },
+      (error, stdout, stderr) => {
         if (error === null) resolve(stdout.trim() === 'focused')
-        else reject(error)
+        // The error's own message starts with the whole script, which buries osascript's reason
+        else if (error.killed) reject(new Error('The browser did not answer in time'))
+        else
+          reject(new Error(stderr.trim().split('\n').at(-1) || `osascript stopped (${error.code})`))
       },
     )
   })

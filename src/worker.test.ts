@@ -393,7 +393,7 @@ test('A failing notification does not turn a successful fetch into a problem', a
   await mounted.deactivate()
 })
 
-test('pr.focus says whether a tab was brought forward, and false when Chrome cannot be asked', async () => {
+test('prs.focus says whether a tab was brought forward, and false when a browser cannot be asked', async () => {
   const asked: string[] = []
   const found = await start({
     focusTab: async (url) => {
@@ -402,7 +402,7 @@ test('pr.focus says whether a tab was brought forward, and false when Chrome can
     },
   })
   const url = 'https://github.com/acme/api/pull/482'
-  assert.equal(await found.mounted.request('pr.focus', { url }), true)
+  assert.equal(await found.mounted.request('prs.focus', { url }), true)
   assert.deepEqual(asked, [url])
   await found.mounted.deactivate()
 
@@ -411,6 +411,6 @@ test('pr.focus says whether a tab was brought forward, and false when Chrome can
       throw new Error('Not authorized to send Apple events to Google Chrome. (-1743)')
     },
   })
-  assert.equal(await denied.mounted.request('pr.focus', { url }), false)
+  assert.equal(await denied.mounted.request('prs.focus', { url }), false)
   await denied.mounted.deactivate()
 })

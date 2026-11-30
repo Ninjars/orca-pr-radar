@@ -237,7 +237,7 @@ export function createWorker(
       return state
     }),
     // Any failure (permission denied, a browser that did not answer) means the panel opens a new tab
-    orca.panels.handle('pr.focus', (input) =>
+    orca.panels.handle('prs.focus', (input) =>
       focusTab(String(input?.url)).catch((error: unknown) => {
         orca.log(`Could not look for an open tab: ${messageOf(error)}`)
         return false
