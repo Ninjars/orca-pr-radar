@@ -25,7 +25,7 @@ Bot comments are ignored. Comments from accounts GitHub does not mark as bots (s
 ## Where it shows up
 
 - **Panel**: a section per repository, the repositories that need you first. Inside each, rows that need you first, then by state, then newest. A **New** badge marks activity by someone else since you last opened that PR from the panel; **Mark n seen** clears them all.
-- **Opening a PR**: pressing a row opens the PR in your browser. On macOS with Google Chrome, if the PR is already open in a tab (including its Files or Commits page, or a link to a comment), PR Radar switches to that tab instead of opening another, and brings its window to the front, switching to the desktop and display it is on. Otherwise, and with any other browser or system, it opens a new tab as usual. See [Access and privacy](#access-and-privacy) for the permission this asks for.
+- **Opening a PR**: pressing a row opens the PR in your browser. On macOS with a Chromium-based browser (Chrome, Chrome Beta or Canary, Chromium, Brave, Edge or Vivaldi), if the PR is already open in a tab (including its Files or Commits page, or a link to a comment), PR Radar switches to that tab instead of opening another, and brings its window to the front, switching to the desktop and display it is on. Otherwise, and with any other browser (such as Safari, Firefox or Arc) or system, it opens a new tab as usual. See [Access and privacy](#access-and-privacy) for the permission this asks for.
 - **Status bar**: `n PRs need you`, with the reasons in its tooltip. Pressing it toggles the right sidebar.
 - **Desktop notification** for:
   - a review requested from you, or re-requested after you reviewed again;
@@ -86,11 +86,11 @@ npm run install-plugin -- --approve ap1-…       # installs
 - The worker runs `gh api graphql` with read-only queries. The sign-in stays in `gh`; the plugin never sees a token.
 - It sends nothing anywhere except GitHub.
 - Orca permissions: read and change its own settings, and show desktop notifications.
-- **Finding an open tab (macOS, Chrome only)**: when you press a row while Chrome is running, the worker runs a short AppleScript (`osascript`) that reads the URLs of Chrome's open tabs, switches to the one showing that PR if there is one, and brings Chrome forward. The tab URLs are compared on your machine and never stored or sent anywhere. It does not run JavaScript in your pages, read their content or change any tab.
+- **Finding an open tab (macOS, Chromium-based browsers only)**: when you press a row, the worker runs a short script (`osascript`, JavaScript for Automation). For each of the browsers listed above that is running, it reads the URLs of the open tabs, switches to the one showing that PR if there is one, and brings that browser forward. It skips browsers that are closed or not installed, and never starts one. The tab URLs are compared on your machine and never stored or sent anywhere. It does not run JavaScript in your pages, read their content or change any tab.
 
-  The first time, macOS asks **"Orca" wants access to control "Google Chrome"**. The request comes from Orca because plugins run inside it. If you allow it, PR Radar uses your existing tab. If you decline, every press opens a new tab, as it would without this feature. You can change your answer later in **System Settings → Privacy & Security → Automation → Orca**. Nothing is asked while Chrome is closed, or on Windows and Linux.
+  The first time, macOS asks once for each running browser, for example **"Orca" wants access to control "Google Chrome"**. The request comes from Orca because plugins run inside it. If you allow it, PR Radar uses your existing tabs in that browser. If you decline, every press opens a new tab, as it would without this feature. You can change your answer later in **System Settings → Privacy & Security → Automation → Orca**. Nothing is asked for a browser that is closed, or on Windows and Linux.
 
-  The permission belongs to Orca, not just PR Radar. Once you allow it, any Orca plugin or terminal command run through Orca can control Chrome too.
+  The permission belongs to Orca, not just PR Radar. Once you allow it, any Orca plugin or terminal command run through Orca can control that browser too.
 
 `orca plugin logs local.pr-radar` shows what the worker recorded.
 
@@ -112,7 +112,7 @@ npm run check              # types, lint, manifest, tests and panel checks
 | `src/github.ts` | The GraphQL query and reading its answer |
 | `src/classify.ts` | Each row's state and reason. Examples in `src/classify.test.ts` |
 | `src/gh.ts` | Runs `gh` |
-| `src/chrome.ts` | Switches to a Chrome tab already showing the PR (macOS) |
+| `src/browser.ts` | Switches to a browser tab already showing the PR (macOS, Chromium-based browsers) |
 | `fixtures/` | A fake `gh` for tests and `orca plugin check` |
 | `scripts/compose-images.py` | Lays the `showcase` scenario's shots out as the catalog images |
 
