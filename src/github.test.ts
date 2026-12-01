@@ -59,6 +59,7 @@ test('reads a node into a PullRequest', () => {
     owner: 'acme',
     repo: 'api',
     draft: true,
+    branch: 'api-482',
     updatedAt: Date.parse('2026-11-24T00:00:00Z'),
     author: 'me',
     mergeable: 'conflict',

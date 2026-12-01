@@ -29,6 +29,7 @@ import {
 import {
   FOCUS_TIMEOUT_MS,
   type MineState,
+  PANEL_REQUEST_MAX_MS,
   type PrRow,
   type PrsState,
   type ReviewState,
@@ -48,6 +49,10 @@ const prs = atom<PrsState | null>(null)
 const failure = atom<string | null>(null)
 // Cleared by the next successful open
 const openFailure = atom<string | null>(null)
+// Rows whose workspace is being made
+const creating = atom<string[]>([])
+// The update problem last dismissed; a different one shows again
+const dismissedProblem = atom<string | null>(null)
 
 const hideDrafts = atom('hideDrafts', false, { persist: 'plugin' })
 // A number of days as a string, or ANY_AGE
@@ -172,6 +177,28 @@ async function refresh(maxAgeMs: number, retry = true): Promise<void> {
   }
 }
 
+async function openWorkspace(workspaceId: string): Promise<void> {
+  try {
+    await plugin.request('prs.openWorkspace', { workspaceId })
+    set(openFailure, null)
+  } catch (error) {
+    set(openFailure, `The workspace: ${messageOf(error)}`)
+  }
+}
+
+async function createWorkspace(row: PrRow): Promise<void> {
+  update(creating, (ids) => [...ids, row.id])
+  try {
+    // The row gets its workspace button when Orca reports the new workspace
+    await plugin.request('prs.createWorkspace', { id: row.id }, { timeoutMs: PANEL_REQUEST_MAX_MS })
+    set(openFailure, null)
+  } catch (error) {
+    set(openFailure, `The new workspace: ${messageOf(error)}`)
+  } finally {
+    update(creating, (ids) => ids.filter((id) => id !== row.id))
+  }
+}
+
 async function openInBrowser(row: PrRow): Promise<void> {
   const state = read(prs)
   markSeen([row.id], state === null ? [] : [...state.mine, ...state.reviews])
@@ -183,7 +210,7 @@ async function openInBrowser(row: PrRow): Promise<void> {
     if (!focused) await shell.openExternal(row.url)
     set(openFailure, null)
   } catch (error) {
-    set(openFailure, messageOf(error))
+    set(openFailure, `The browser: ${messageOf(error)}`)
   }
 }
 
@@ -247,6 +274,33 @@ function ItemBody({ item, fresh }: { item: Item; fresh: boolean }) {
   )
 }
 
+/** Opens the row's workspace, or makes one when its repository has a local project. */
+function WorkspaceAction({ row }: { row: PrRow }) {
+  const { workspaceId } = row
+  if (workspaceId !== null) {
+    return (
+      <IconButton
+        icon="branch"
+        label="Open its workspace"
+        variant="ghost"
+        size="xs"
+        onPress={() => openWorkspace(workspaceId)}
+      />
+    )
+  }
+  if (row.projectId === null || row.branch === null) return null
+  if (read(creating).includes(row.id)) return <Spinner label="Making its workspace" labelHidden />
+  return (
+    <IconButton
+      icon="add"
+      label="Make a workspace for it"
+      variant="ghost"
+      size="xs"
+      onPress={() => createWorkspace(row)}
+    />
+  )
+}
+
 function RepoSection({ section }: { section: Section }) {
   const marks = read(seen)
   const start = read(since)
@@ -264,14 +318,23 @@ function RepoSection({ section }: { section: Section }) {
       open={!read(collapsed).includes(section.repo)}
       onChange={(open) => toggleRepo(section.repo, open)}
     >
-      <List label={section.repo}>
+      <Stack gap="none">
         {section.items.map((item) => (
-          // The key must be on the ListItem itself to identify the row
-          <ListItem key={item.row.id} onPress={() => openInBrowser(item.row)}>
-            <ItemBody item={item} fresh={isNew(item.row, marks, start)} />
-          </ListItem>
+          // A pressable ListItem cannot hold a button and a List holds only ListItems, so each
+          // row is its own List with the workspace button beside it
+          <Row key={item.row.id} gap="none" align="center">
+            <Box grow shrink minWidth={0}>
+              <List label={section.repo}>
+                {/* Its key is what tests find the row by */}
+                <ListItem key={item.row.id} onPress={() => openInBrowser(item.row)}>
+                  <ItemBody item={item} fresh={isNew(item.row, marks, start)} />
+                </ListItem>
+              </List>
+            </Box>
+            <WorkspaceAction row={item.row} />
+          </Row>
         ))}
-      </List>
+      </Stack>
     </Collapsible>
   )
 }
@@ -372,6 +435,27 @@ function Header({ state }: { state: PrsState }) {
   )
 }
 
+function Problem({
+  title,
+  text,
+  onDismiss,
+}: {
+  title: string
+  text: string
+  onDismiss: () => void
+}) {
+  return (
+    <Callout tone="danger" title={title} icon="error">
+      <Row justify="between" align="start" gap="xs">
+        <Box shrink minWidth={0}>
+          <Text size="xs">{text}</Text>
+        </Box>
+        <IconButton icon="close" label="Dismiss" variant="ghost" size="xs" onPress={onDismiss} />
+      </Row>
+    </Callout>
+  )
+}
+
 export default function PrsPanel() {
   const state = read(prs)
   const failed = read(failure)
@@ -410,15 +494,15 @@ export default function PrsPanel() {
   return (
     <Stack gap="sm">
       <Header state={state} />
-      {problem === null ? null : (
-        <Callout tone="danger" title="Could not update" icon="error">
-          <Text size="xs">{problem}</Text>
-        </Callout>
+      {problem === null || problem === read(dismissedProblem) ? null : (
+        <Problem
+          title="Could not update"
+          text={problem}
+          onDismiss={() => set(dismissedProblem, problem)}
+        />
       )}
       {notOpened === null ? null : (
-        <Callout tone="danger" title="Could not open in the browser" icon="error">
-          <Text size="xs">{notOpened}</Text>
-        </Callout>
+        <Problem title="Could not open" text={notOpened} onDismiss={() => set(openFailure, null)} />
       )}
       {state.warning === null ? null : (
         <Text size="xs" tone="warning">

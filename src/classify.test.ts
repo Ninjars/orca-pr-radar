@@ -33,6 +33,7 @@ function pr(overrides: Partial<PullRequest> = {}): PullRequest {
     viewerReview: null,
     viewerReviewedAt: null,
     lastCommitAt: null,
+    branch: null,
     comments: [],
     threads: [],
     incomplete: false,

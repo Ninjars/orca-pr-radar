@@ -72,6 +72,14 @@
         "action": "sidebar.right.toggle"
       }
     ],
+    "events": [
+      {
+        "on": "workspace.created"
+      },
+      {
+        "on": "workspace.removed"
+      }
+    ],
     "statusBarItems": [
       {
         "id": "prs",
@@ -88,6 +96,12 @@
     },
     {
       "kind": "notifications:show"
+    },
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
     }
   ]
 }

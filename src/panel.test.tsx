@@ -20,6 +20,9 @@ function row<S extends string>(
     // Slightly older, so a row exactly on an age boundary does not flake
     updatedAt: Date.now() - days * DAY - 1000,
     draft: false,
+    branch: null,
+    workspaceId: null,
+    projectId: null,
     state,
     attention: state === 'fix' || state === 'review',
     activityAt: null,
@@ -74,6 +77,8 @@ async function open(
 ) {
   const asked: number[] = []
   const focusAsked: string[] = []
+  const workspacesOpened: string[] = []
+  const workspacesMade: string[] = []
   const host = mockHost({
     requests: {
       'prs.get': () => state,
@@ -85,6 +90,16 @@ async function open(
         focusAsked.push(url)
         return focused
       },
+      'prs.createWorkspace': ({ id }: { id: string }) => {
+        if (id === 'dots-3') throw hostError('action_failed', 'branch not found')
+        workspacesMade.push(id)
+        return { created: true as const }
+      },
+      'prs.openWorkspace': ({ workspaceId }: { workspaceId: string }) => {
+        if (workspaceId === 'gone') throw hostError('action_failed', 'no such workspace')
+        workspacesOpened.push(workspaceId)
+        return { opened: true as const }
+      },
     },
     results: { 'shell.openExternal': { opened: true } },
   })
@@ -95,11 +110,12 @@ async function open(
     assert.deepEqual(view.warnings, [])
     await view.unmount()
   }
-  return { view, host, asked, focusAsked, shows, close }
+  return { view, host, asked, focusAsked, workspacesOpened, workspacesMade, shows, close }
 }
 
 const lists = (view: Awaited<ReturnType<typeof open>>['view']) =>
-  view.findAll({ type: 'List' }).map((list) => list.label)
+  // A List per row, labelled with its section
+  [...new Set(view.findAll({ type: 'List' }).map((list) => list.label))]
 const order = (view: Awaited<ReturnType<typeof open>>['view']) =>
   view.findAll({ type: 'ListItem' }).map((item) => item.key)
 
@@ -200,11 +216,46 @@ test('a failed open shows why, until the next open succeeds', async () => {
     throw hostError('action_failed', 'no browser')
   })
   await view.press({ testId: 'api-482' })
-  assert.ok(shows('no browser'))
-  assert.ok(view.find({ label: 'Could not open in the browser' }))
+  assert.ok(shows('The browser: no browser'))
+  assert.ok(view.find({ label: 'Could not open' }))
   host.respond('shell.openExternal', { opened: true })
   await view.press({ testId: 'api-482' })
-  assert.ok(!shows('no browser'))
+  assert.ok(!shows('The browser: no browser'))
+  await close()
+})
+
+test('A row with a workspace has a button that opens it; a failure says why', async () => {
+  const withWorkspace = (id: string) => (r: PrRow<MineState>) =>
+    r.id === 'api-482' ? { ...r, workspaceId: id } : r
+  const { view, host, workspacesOpened, close } = await open(
+    ready({ mine: MINE.map(withWorkspace('ws-1')) }),
+  )
+  assert.equal(view.findAll({ label: 'Open its workspace' }).length, 1)
+  await view.press({ label: 'Open its workspace' })
+  assert.deepEqual(workspacesOpened, ['ws-1'])
+  // Not the browser
+  assert.deepEqual(host.callsOf('shell.openExternal'), [])
+  await close()
+
+  const gone = await open(ready({ mine: MINE.map(withWorkspace('gone')) }))
+  await gone.view.press({ label: 'Open its workspace' })
+  assert.ok(gone.shows('The workspace: no such workspace'))
+  await gone.view.press({ label: 'Dismiss' })
+  assert.ok(!gone.shows('The workspace: no such workspace'))
+  await gone.close()
+})
+
+test('A row with a local project and no workspace can have one made', async () => {
+  const local = (r: PrRow<MineState>) =>
+    ['api-482', 'dots-3'].includes(r.id) ? { ...r, branch: r.id, projectId: 'github:acme/api' } : r
+  const { view, workspacesMade, shows, close } = await open(ready({ mine: MINE.map(local) }))
+  assert.equal(view.findAll({ label: 'Make a workspace for it' }).length, 2)
+  const [api, dots] = view.findAll({ label: 'Make a workspace for it' })
+  // acme/api comes before dotfiles
+  await view.press(api as NonNullable<typeof api>)
+  assert.deepEqual(workspacesMade, ['api-482'])
+  await view.press(dots as NonNullable<typeof dots>)
+  assert.ok(shows('The new workspace: branch not found'))
   await close()
 })
 
@@ -317,6 +368,8 @@ test('a failed fetch shows why and keeps earlier rows', async () => {
   const later = await open(ready({ status: 'problem', problem: 'GitHub did not answer in time' }))
   assert.ok(later.shows('GitHub did not answer in time'))
   assert.ok(later.view.find({ testId: 'api-482' }))
+  await later.view.press({ label: 'Dismiss' })
+  assert.ok(!later.shows('GitHub did not answer in time'))
   await later.close()
 })
 

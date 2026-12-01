@@ -14,6 +14,11 @@ export interface PrRow<S extends string = string> {
   note: string
   updatedAt: number
   draft: boolean
+  // The head branch, and the Orca workspace that has it checked out
+  branch: string | null
+  workspaceId: string | null
+  // The local Orca project of its repository, to make a workspace in
+  projectId: string | null
   state: S
   // The viewer's turn: a fix, comments to answer, a review requested, or replies to their review
   attention: boolean
@@ -44,6 +49,11 @@ export interface PrsState {
 // How long the worker waits for the browsers, long enough to answer macOS's Automation prompt.
 // The panel waits a little longer, so it never opens a second tab while the script still runs
 export const FOCUS_TIMEOUT_MS = 30_000
+// Fetching the branch, then checking out what may be a large repository; together within the
+// 120 s Orca lets a panel wait for its worker
+export const FETCH_TIMEOUT_MS = 30_000
+export const CREATE_TIMEOUT_MS = 80_000
+export const PANEL_REQUEST_MAX_MS = 120_000
 
 declare module 'orca' {
   interface PluginRequests {
@@ -53,6 +63,10 @@ declare module 'orca' {
     'prs.refresh': { input: { maxAgeMs: number }; output: PrsState }
     /** Brings forward a browser tab already showing url; false when there is none. */
     'prs.focus': { input: { url: string }; output: boolean }
+    /** Shows a row's Orca workspace, as clicking it in the sidebar does. */
+    'prs.openWorkspace': { input: { workspaceId: string }; output: { opened: true } }
+    /** Makes a workspace on the row's branch in its local project, links the PR and shows it. */
+    'prs.createWorkspace': { input: { id: string }; output: { created: true } }
   }
   interface PluginPanelEvents {
     'prs.changed': PrsState

@@ -41,6 +41,8 @@ export interface PullRequest {
   owner: string
   repo: string
   draft: boolean
+  // The head branch; null when GitHub did not say
+  branch: string | null
   updatedAt: number
   // null for a deleted account
   author: string | null

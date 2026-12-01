@@ -8,6 +8,7 @@ import { createGh, type GitHub } from './gh.ts'
 import { parseTargets } from './github.ts'
 import type { PrRow, PrsState } from './protocol.ts'
 import { toOneLine } from './text.ts'
+import { createPrWorkspace, githubRemotes, readRemotes, type WorkspacePlan } from './workspace.ts'
 
 const MESSAGE_MAX = 300
 // Wait before the one re-fetch for conflicts GitHub had not computed yet
@@ -39,6 +40,9 @@ export interface WorkerOptions {
   // Off when unset, so tests fetch only when asked
   pollMs?: number
   focusTab?: (url: string) => Promise<boolean>
+  createWorkspace?: (plan: WorkspacePlan) => Promise<void>
+  // What `git remote -v` prints in a clone
+  readRemotes?: (path: string) => Promise<string>
 }
 
 const STATUS_ID = 'prs'
@@ -62,6 +66,10 @@ const VERB = { approved: 'approved', changes: 'requested changes', commented: 'c
 const newestReviews = (state: PrsState) =>
   new Map(state.mine.map((row) => [row.id, Math.max(0, ...row.submitted.map((r) => r.at))]))
 
+/** The row's repository as lower-case owner/repo, as githubRemotes names it. */
+const repoKeyOf = (row: PrRow) =>
+  new URL(row.url).pathname.split('/').slice(1, 3).join('/').toLowerCase()
+
 const messageOf = (error: unknown) =>
   toOneLine(error instanceof Error ? error.message : String(error), MESSAGE_MAX)
 
@@ -72,6 +80,8 @@ export function createWorker(
 ): Worker {
   const settleMs = options.settleMs ?? DEFAULT_SETTLE_MS
   const focusTab = options.focusTab ?? focusBrowserTab
+  const createWorkspace = options.createWorkspace ?? createPrWorkspace
+  const remotesIn = options.readRemotes ?? readRemotes
   let state = STARTING
   let disposed = false
   // Bumped on a settings change, so a fetch started under the old settings is dropped
@@ -99,6 +109,65 @@ export function createWorker(
 
   const logFailure = (what: string) => (error: unknown) =>
     orca.log(`${what} failed: ${messageOf(error)}`)
+
+  // By clone path. Orca does not tell plugins which repository a project is, so its remotes do;
+  // ponytail: read once per worker run, so a remote added later counts after a restart
+  const remotesByPath = new Map<string, Promise<Map<string, string>>>()
+  const remotesOf = (path: string) => {
+    let remotes = remotesByPath.get(path)
+    if (remotes === undefined) {
+      remotes = remotesIn(path).then(githubRemotes, (error: unknown) => {
+        logFailure(`git remote in ${path}`)(error)
+        remotesByPath.delete(path)
+        return new Map<string, string>()
+      })
+      remotesByPath.set(path, remotes)
+    }
+    return remotes
+  }
+
+  /** Local Git projects, with the GitHub repositories their remotes point at. */
+  const projects = async () => {
+    const listed = await orca.host.call('project.list').catch((error: unknown) => {
+      logFailure('project.list')(error)
+      return { projects: [] }
+    })
+    const local = listed.projects.filter((p) => p.kind === 'git' && p.hostId === 'local')
+    return Promise.all(local.map(async (p) => ({ ...p, remotes: await remotesOf(p.path) })))
+  }
+
+  /** Finds each row's workspace (its branch checked out) and local project; none when Orca cannot say. */
+  const localLinker = async () => {
+    const [listed, local] = await Promise.all([
+      orca.host.call('workspace.list').catch((error: unknown) => {
+        logFailure('workspace.list')(error)
+        return { workspaces: [] }
+      }),
+      projects(),
+    ])
+    return <S extends string>(row: PrRow<S>): PrRow<S> => {
+      const project = local.find((p) => p.remotes.has(repoKeyOf(row)))
+      const matches = listed.workspaces.filter(
+        (w) => row.branch !== null && w.branch?.replace(/^refs\/heads\//, '') === row.branch,
+      )
+      // ponytail: a workspace of another project with the same branch is taken when none of this
+      // one's has it, for a project on a host whose remotes this worker cannot read
+      const workspace = matches.find((w) => w.projectId === project?.id) ?? matches[0]
+      return { ...row, workspaceId: workspace?.id ?? null, projectId: project?.id ?? null }
+    }
+  }
+
+  const linked = (
+    link: Awaited<ReturnType<typeof localLinker>>,
+    rows: Pick<PrsState, 'mine' | 'reviews'>,
+  ) => ({ mine: rows.mine.map(link), reviews: rows.reviews.map(link) })
+
+  /** A workspace came or went: links the rows already fetched again, without asking GitHub. */
+  const relink = async () => {
+    const link = await localLinker()
+    // Linked to the rows as they are now, in case a fetch landed meanwhile
+    if (!disposed && state.fetchedAt !== null) publish(linked(link, state))
+  }
 
   const announce = async () => {
     const now = attentionOf(state)
@@ -177,8 +246,11 @@ export function createWorker(
     cached = details
     const ignored = invalid.length > 0 ? `Ignored targets: ${invalid.join(', ')}` : null
     const warnings = [ignored, found.warning].filter((text) => text !== null)
+    const link = await localLinker()
+    if (!current()) return false
     publish({
       ...found,
+      ...linked(link, found),
       status: 'ready',
       problem: null,
       warning: warnings.length > 0 ? toOneLine(warnings.join('. '), MESSAGE_MAX) : null,
@@ -243,6 +315,28 @@ export function createWorker(
         return false
       }),
     ),
+    orca.panels.handle('prs.openWorkspace', (input) =>
+      orca.host.call('workspace.open', { workspaceId: String(input?.workspaceId) }),
+    ),
+    orca.panels.handle('prs.createWorkspace', async (input) => {
+      const row = [...state.mine, ...state.reviews].find((r) => r.id === input?.id)
+      const project = (await projects()).find((p) => p.id === row?.projectId)
+      const remote = row === undefined ? undefined : project?.remotes.get(repoKeyOf(row))
+      if (row === undefined || row.branch === null || project === undefined || !remote) {
+        throw new Error('This pull request has no local project to make a workspace in')
+      }
+      await createWorkspace({
+        path: project.path,
+        projectId: project.id,
+        remote,
+        branch: row.branch,
+        number: row.number,
+        title: row.title,
+      })
+      return { created: true as const }
+    }),
+    orca.events.on('workspace.created', relink),
+    orca.events.on('workspace.removed', relink),
     orca.settings.onDidChange((change) => {
       if (change.key === 'notify') return
       stopCurrent()

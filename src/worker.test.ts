@@ -3,6 +3,7 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import { answer, prNode, withDetails } from '../fixtures/samples.ts'
 import type { PrRow, PrsState } from './protocol.ts'
 import { createWorker, type Worker } from './worker.ts'
+import type { WorkspacePlan } from './workspace.ts'
 
 const placeOf = (row: PrRow) => row.url.replace('https://github.com/', '').replace('/pull/', ' #')
 
@@ -19,6 +20,9 @@ async function start(
     reply?: Fake['reply']
     host?: MockHost
     focusTab?: (url: string) => Promise<boolean>
+    createWorkspace?: (plan: WorkspacePlan) => Promise<void>
+    // By clone path, the GitHub repositories its remotes point at
+    remotes?: Record<string, string[]>
   } = {},
 ) {
   const fake: Fake = {
@@ -49,7 +53,15 @@ async function start(
               },
             }
           },
-          { settleMs: 5, focusTab: options.focusTab ?? (async () => false) },
+          {
+            settleMs: 5,
+            focusTab: options.focusTab ?? (async () => false),
+            createWorkspace: options.createWorkspace ?? (async () => undefined),
+            readRemotes: async (path) =>
+              (options.remotes?.[path] ?? [])
+                .map((repo, i) => `r${i}\tgit@github.com:${repo}.git (fetch)`)
+                .join('\n'),
+          },
         )
       },
       deactivate: () => worker?.dispose(),
@@ -413,4 +425,177 @@ test('prs.focus says whether a tab was brought forward, and false when a browser
   })
   assert.equal(await denied.mounted.request('prs.focus', { url }), false)
   await denied.mounted.deactivate()
+})
+
+test('Rows get the workspace with their branch checked out, and can open it', async () => {
+  const host = mockHost({
+    results: {
+      'workspace.list': {
+        workspaces: [
+          {
+            id: 'main',
+            kind: 'worktree',
+            name: 'main',
+            path: '/m',
+            branch: 'refs/heads/main',
+            hostId: 'local',
+          },
+          {
+            id: 'other',
+            kind: 'worktree',
+            name: 'x',
+            projectId: 'web-repo',
+            path: '/o',
+            branch: 'refs/heads/api-1',
+            hostId: 'local',
+          },
+          {
+            id: 'ws',
+            kind: 'worktree',
+            name: 'x',
+            projectId: 'api-repo',
+            path: '/w',
+            branch: 'refs/heads/api-1',
+            hostId: 'local',
+          },
+        ],
+        truncated: false,
+      },
+      'workspace.open': { opened: true },
+      'project.list': {
+        projects: [{ id: 'api-repo', name: 'x', kind: 'git', hostId: 'local', path: '/api' }],
+        truncated: false,
+      },
+    },
+  })
+  const { mounted, refresh } = await start({
+    host,
+    remotes: { '/api': ['acme/api'] },
+    reply: (q) => answer(isMine(q) ? [prNode('acme/api#1'), prNode('acme/api#2')] : []),
+  })
+  const state = await refresh()
+  const ids = Object.fromEntries(state.mine.map((row) => [row.number, row.workspaceId]))
+  // The same branch in another project loses to the one of the repository
+  assert.deepEqual(ids, { 1: 'ws', 2: null })
+  await mounted.request('prs.openWorkspace', { workspaceId: 'ws' })
+  assert.deepEqual(host.callsOf('workspace.open'), [{ workspaceId: 'ws' }])
+  await mounted.deactivate()
+})
+
+test('A workspace list Orca refuses leaves rows without a workspace, not a problem', async () => {
+  const { mounted, refresh } = await start({
+    host: mockHost({ capabilities: ['settings:own', 'notifications:show'] }),
+    reply: (q) => answer(isMine(q) ? [prNode('acme/api#1')] : []),
+  })
+  const state = await refresh()
+  assert.equal(state.status, 'ready')
+  assert.equal(state.mine[0]?.workspaceId, null)
+  await mounted.deactivate()
+})
+
+test('A workspace removed or created links the rows again without fetching', async () => {
+  const api1 = {
+    id: 'ws',
+    kind: 'worktree',
+    name: 'x',
+    path: '/w',
+    branch: 'api-1',
+    hostId: 'local',
+  }
+  const host = mockHost({ results: { 'workspace.list': { workspaces: [api1], truncated: false } } })
+  const { fake, mounted, refresh, states } = await start({
+    host,
+    reply: (q) => answer(isMine(q) ? [prNode('acme/api#1')] : []),
+  })
+  await refresh()
+  const fetches = fake.queries.length
+  const linkedTo = () => states().at(-1)?.mine[0]?.workspaceId
+
+  host.respond('workspace.list', { workspaces: [], truncated: false })
+  await mounted.emit('workspace.removed', { workspaceId: 'ws', kind: 'worktree', path: '/w' })
+  await until(() => linkedTo() === null)
+
+  host.respond('workspace.list', { workspaces: [api1], truncated: false })
+  await mounted.emit('workspace.created', {
+    workspaceId: 'ws',
+    kind: 'worktree',
+    path: '/w',
+    branch: 'api-1',
+  })
+  await until(() => linkedTo() === 'ws')
+  assert.equal(fake.queries.length, fetches)
+  await mounted.deactivate()
+})
+
+test('A row whose repository has a local project can have a workspace made for it', async () => {
+  const project = (id: string, extra = {}) => ({
+    id,
+    name: 'x',
+    kind: 'git',
+    hostId: 'local',
+    path: `/code/${id}`,
+    ...extra,
+  })
+  const host = mockHost({
+    results: {
+      'workspace.list': { workspaces: [], truncated: false },
+      'project.list': {
+        projects: [
+          project('api'),
+          project('web', { hostId: 'ssh:box' }),
+          project('docs', { kind: 'folder' }),
+          project('other'),
+        ],
+        truncated: false,
+      },
+    },
+  })
+  const plans: WorkspacePlan[] = []
+  const { mounted, refresh } = await start({
+    host,
+    // A fork's clone: one remote is the fork, the other the repository the PRs are in
+    remotes: {
+      '/code/api': ['me/api', 'Acme/API'],
+      '/code/web': ['acme/web'],
+      '/code/docs': ['acme/docs'],
+      '/code/other': ['acme/other'],
+    },
+    createWorkspace: async (plan) => {
+      plans.push(plan)
+    },
+    reply: (q) =>
+      answer(
+        isMine(q)
+          ? [
+              prNode('acme/api#1', { title: 'Retry less' }),
+              prNode('acme/web#2'),
+              prNode('acme/docs#3'),
+              prNode('acme/gone#4'),
+            ]
+          : [],
+      ),
+  })
+  const state = await refresh()
+  const projects = Object.fromEntries(state.mine.map((row) => [row.number, row.projectId]))
+  // Only a local Git project whose remotes point at the repository counts
+  assert.deepEqual(projects, { 1: 'api', 2: null, 3: null, 4: null })
+
+  const api = state.mine.find((row) => row.number === 1)
+  await mounted.request('prs.createWorkspace', { id: api?.id ?? '' })
+  assert.deepEqual(plans, [
+    {
+      path: '/code/api',
+      projectId: 'api',
+      remote: 'r1',
+      branch: 'api-1',
+      number: 1,
+      title: 'Retry less',
+    },
+  ])
+  const web = state.mine.find((row) => row.number === 2)
+  await assert.rejects(
+    mounted.request('prs.createWorkspace', { id: web?.id ?? '' }),
+    /no local project/,
+  )
+  await mounted.deactivate()
 })
