@@ -66,10 +66,11 @@ function run(command: string, args: string[], timeout: number): Promise<string> 
 export async function createPrWorkspace(plan: WorkspacePlan): Promise<void> {
   const { remote } = plan
   const tracking = `${remote}/${plan.branch}`
-  // An explicit refspec, so the remote-tracking ref the workspace starts from is up to date
+  // An explicit refspec, so the remote-tracking ref the workspace starts from is up to date. Forced
+  // (+), as git's default refspec is, or a branch its author rebased and force-pushed is refused
   await run(
     'git',
-    ['-C', plan.path, 'fetch', remote, `refs/heads/${plan.branch}:refs/remotes/${tracking}`],
+    ['-C', plan.path, 'fetch', remote, `+refs/heads/${plan.branch}:refs/remotes/${tracking}`],
     FETCH_TIMEOUT_MS,
   )
   await run(
