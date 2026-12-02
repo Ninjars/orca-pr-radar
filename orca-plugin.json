@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "pr-radar",
   "name": "PR Radar",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Your open pull requests and the reviews asked of you, across every repository, in a section per repository. Flags what needs you: failing checks, conflicts, comments waiting for your reply, re-requested reviews and replies to your review. Reads GitHub through the gh command.",
   "author": {
     "name": "Ninjars",
